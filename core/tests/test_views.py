@@ -150,6 +150,58 @@ class ViewsTestCase(TestCase):
         new_feed = Feed.objects.get(feed_url="http://example.com/technews.xml")
         self.assertTrue(new_feed.tags.filter(name="News").exists())
 
+    def test_import_opml_reuses_feeds_and_tags_with_duplicate_keys(self):
+        """The same feed URL in two languages, or two tags with one name,
+        must not abort the import."""
+        url = "http://example.com/shared.xml"
+        Feed.objects.create(feed_url=url, target_language="English")
+        Feed.objects.create(feed_url=url, target_language="French")
+        Tag.objects.create(name="News")
+        Tag.objects.create(name="News")
+        opml_content = f"""
+        <opml version="2.0">
+            <body>
+                <outline text="News">
+                    <outline text="Shared" type="rss" xmlUrl="{url}" />
+                    <outline text="Local" type="rss" xmlUrl="file:///etc/passwd" />
+                </outline>
+            </body>
+        </opml>
+        """
+        request = self.factory.post(
+            "/fake-url", {"opml_file": self._create_opml_file(opml_content)}
+        )
+        messages = self._setup_request_with_messages(request)
+
+        import_opml(request)
+
+        self.assertIn("OPML file imported successfully.", [str(m) for m in messages])
+        self.assertEqual(Feed.objects.filter(feed_url=url).count(), 2)
+        self.assertEqual(Tag.objects.filter(name="News").count(), 2)
+        self.assertTrue(Feed.objects.filter(feed_url=url, tags__name="News").exists())
+        self.assertFalse(Feed.objects.filter(feed_url__startswith="file:").exists())
+
+    def test_import_opml_accepts_file_spooled_to_disk(self):
+        """Uploads above FILE_UPLOAD_MAX_MEMORY_SIZE arrive as temporary files."""
+        from django.core.files.uploadedfile import TemporaryUploadedFile
+
+        opml_file = TemporaryUploadedFile("big.opml", "application/xml", 0, "utf-8")
+        opml_file.write(
+            b'<opml version="2.0"><body><outline text="Big" type="rss" '
+            b'xmlUrl="http://example.com/big.xml" /></body></opml>'
+        )
+        opml_file.seek(0)
+        request = self.factory.post("/fake-url")
+        request._files = {"opml_file": opml_file}
+        request._post = {}
+        self._setup_request_with_messages(request)
+
+        import_opml(request)
+
+        self.assertTrue(
+            Feed.objects.filter(feed_url="http://example.com/big.xml").exists()
+        )
+
     def test_import_opml_invalid_file(self):
         """Test importing an invalid OPML file (missing body)."""
         opml_content = "<opml version='2.0'><head></head></opml>"
@@ -223,7 +275,7 @@ class ViewsTestCase(TestCase):
 
         self.assertEqual(response.status_code, 200)
         mock_cache_rss.assert_called_once_with(self.feed.slug, "t", "xml")
-        response_content = b"".join(response.streaming_content)
+        response_content = response.content
         self.assertEqual(response_content, cached_content.encode())
 
     @patch("core.views.cache_tag")
@@ -237,7 +289,7 @@ class ViewsTestCase(TestCase):
 
         self.assertEqual(response.status_code, 200)
         mock_cache_tag.assert_called_once_with(self.tag.slug, "t", "xml")
-        response_content = b"".join(response.streaming_content)
+        response_content = response.content
         self.assertEqual(response_content, cached_content.encode())
 
     @patch("core.views.cache_tag")
@@ -313,9 +365,9 @@ class ViewsTestCase(TestCase):
         request = self.factory.post("/fake-url", {"opml_file": opml_file})
         messages = self._setup_request_with_messages(request)
 
-        # Mock Feed.objects.get_or_create to raise an exception
-        with patch("core.views.Feed.objects.get_or_create") as mock_get_or_create:
-            mock_get_or_create.side_effect = Exception("Database error")
+        with patch(
+            "core.views.Feed.objects.create", side_effect=Exception("Database error")
+        ):
 
             initial_feed_count = Feed.objects.count()
             import_opml(request)

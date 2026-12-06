@@ -614,7 +614,8 @@ class UpdateFeedsForFrequencyTests(SimpleTestCase):
         )
 
         with patch(
-            "core.management.commands.feed_updater.current_time", "2024-01-01 12:00:00"
+            "core.management.commands.feed_updater._current_time",
+            return_value="2024-01-01 12:00:00",
         ):
             cmd.update_feeds_for_frequency("hourly")
 
@@ -642,7 +643,8 @@ class UpdateFeedsForFrequencyTests(SimpleTestCase):
         mock_feed_model.objects.filter.side_effect = Exception("Database error")
 
         with patch(
-            "core.management.commands.feed_updater.current_time", "2024-01-01 12:00:00"
+            "core.management.commands.feed_updater._current_time",
+            return_value="2024-01-01 12:00:00",
         ):
             cmd.update_feeds_for_frequency("daily")
 

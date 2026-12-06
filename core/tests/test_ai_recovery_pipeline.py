@@ -65,7 +65,7 @@ class AIRecoveryPipelineTests(TestCase):
     def atom_titles(self, path):
         response = self.client.get(path)
         self.assertEqual(response.status_code, 200)
-        content = b"".join(response.streaming_content)
+        content = response.content
         response.close()
         tree = ElementTree.fromstring(content)
         self.assertEqual(tree.tag, "{http://www.w3.org/2005/Atom}feed")

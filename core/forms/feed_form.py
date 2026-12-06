@@ -1,5 +1,6 @@
 from django import forms
 from django.db import transaction
+from django.db.models import Q
 from django.utils.translation import gettext_lazy as _
 from core.models import Feed, OpenAIAgent
 from utils.modelAdmin_utils import get_all_agent_choices
@@ -49,16 +50,28 @@ class FeedForm(forms.ModelForm):
 
     def __init__(self, *args, **kwargs):
         super(FeedForm, self).__init__(*args, **kwargs)
+        instance = self.instance
 
-        # 获取翻译器的选择项，并在开头添加空选项
+        # An agent is not valid while it is being re-validated (or after it
+        # failed). The feed's current agents must stay selectable, or simply
+        # saving the feed in that window would silently unset them.
         agent_choices = get_all_agent_choices()
+        if instance.translator_content_type_id and instance.translator_object_id:
+            current = (
+                f"{instance.translator_content_type_id}:{instance.translator_object_id}"
+            )
+            self.fields["translator_option"].initial = current
+            translator = instance.translator
+            if translator and current not in dict(agent_choices):
+                agent_choices.append((current, translator.name))
         self.fields["translator_option"].choices = [
             ("", _("Select a valid agent..."))
         ] + agent_choices
 
-        # 限制 summarizer 字段的选择项，只显示有效的 OpenAI agents
         if "summarizer" in self.fields:
-            self.fields["summarizer"].queryset = OpenAIAgent.objects.filter(valid=True)
+            self.fields["summarizer"].queryset = OpenAIAgent.objects.filter(
+                Q(valid=True) | Q(pk=instance.summarizer_id)
+            )
             self.fields["summarizer"].empty_label = _("Select a valid OpenAI agent...")
 
         self.fields["name"].widget.attrs.update(
@@ -73,25 +86,8 @@ class FeedForm(forms.ModelForm):
             }
         )
 
-        # 如果是已创建的对象，设置默认值
-        instance = getattr(self, "instance", None)
-        if instance and instance.pk:
-            self._set_initial_values(instance)
-
-    def _set_initial_values(self, instance):
-        if instance.translator_content_type and instance.translator_object_id:
-            self.fields[
-                "translator_option"
-            ].initial = (
-                f"{instance.translator_content_type.id}:{instance.translator_object_id}"
-            )
-        if instance.update_frequency:
+        if instance.pk and instance.update_frequency:
             self.fields["simple_update_frequency"].initial = instance.update_frequency
-
-        # 直接设置布尔字段的初始值，无需转换
-        self.fields["translate_title"].initial = instance.translate_title
-        self.fields["translate_content"].initial = instance.translate_content
-        self.fields["summary"].initial = instance.summary
 
     def _process_translator(self, instance):
         if self.cleaned_data["translator_option"]:
@@ -119,7 +115,6 @@ class FeedForm(forms.ModelForm):
 
         self._process_translator(instance)
         self._process_update_frequency(instance)
-        # 布尔字段直接由 ModelForm 处理，无需额外处理
 
         if commit:
             instance.save()

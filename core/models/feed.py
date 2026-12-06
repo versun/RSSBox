@@ -8,6 +8,7 @@ from django.db.models.signals import pre_delete
 from django.dispatch import receiver
 from django.utils.translation import gettext_lazy as _
 from django.core.validators import MinValueValidator, MaxValueValidator
+from utils.text_handler import cap_log_bytes
 
 
 class Feed(models.Model):
@@ -65,7 +66,7 @@ class Feed(models.Model):
     )
     max_posts = models.IntegerField(
         _("Max Posts"),
-        default=os.getenv("default_max_posts", 20),
+        default=int(os.getenv("default_max_posts", 20)),
         help_text=_("Max number of posts to be fetched"),
     )
 
@@ -159,9 +160,6 @@ class Feed(models.Model):
         null=True,
         help_text=_("Addtional Prompt for translation and summary"),
     )
-    # category = SingleTagField(
-    #     force_lowercase=True, blank=True, help_text=_("Enter a category string")
-    # )
     tags = models.ManyToManyField(
         "Tag", blank=True, related_name="feeds", verbose_name=_("Tags")
     )
@@ -220,14 +218,18 @@ class Feed(models.Model):
                 f"{self.feed_url}:{self.target_language}:{settings.SECRET_KEY}",
             ).hex
 
+        # Snap up to the nearest cron bucket; values beyond the largest
+        # bucket would match no scheduled frequency and never update at all.
         thresholds = [5, 15, 30, 60, 1440, 10080]
         for threshold in thresholds:
             if self.update_frequency <= threshold:
                 self.update_frequency = threshold
                 break
+        else:
+            self.update_frequency = thresholds[-1]
 
-        if len(self.log.encode("utf-8")) > 2048:
-            self.log = self.log[-2048:]
+        if self.log:
+            self.log = cap_log_bytes(self.log, 2048)
 
         if not self.translator_content_type_id:
             self.translator_content_type_id = None
@@ -249,6 +251,22 @@ class Feed(models.Model):
             queryset = queryset.filter(pk__in=recent_ids)
         for filter_obj in filters:
             queryset = filter_obj.apply_filter(queryset)
+        return queryset
+
+    @property
+    def processable_entries(self):
+        """Entries worth fetching, translating and summarising.
+
+        Leaves out what a ``skip_processing`` filter hides anyway. Recomputed
+        on every run, so editing or removing the filter needs no cleanup.
+        """
+        queryset = self.entries.all()
+        for filter_obj in self.filters.all():
+            if (
+                filter_obj.skip_processing
+                and filter_obj.filter_method != filter_obj.AI_ONLY
+            ):
+                queryset = filter_obj.apply_keywords_filter(queryset)
         return queryset
 
 

@@ -1,5 +1,6 @@
 from django import forms
 from django.db import transaction
+from django.db.models import Q
 from django.utils.translation import gettext_lazy as _
 from core.models import Filter, OpenAIAgent
 from tagulous.forms import TagField
@@ -8,6 +9,7 @@ from django.forms import CheckboxSelectMultiple
 
 class FilterForm(forms.ModelForm):
     FIELD_CHOICES = (
+        ("link", _("Link")),
         ("original_title", _("Original Title")),
         ("original_content", _("Original Content")),
         ("translated_title", _("Translated Title")),
@@ -28,6 +30,7 @@ class FilterForm(forms.ModelForm):
     class Meta:
         model = Filter
         exclude = [
+            "filter_link",
             "filter_original_title",
             "filter_original_content",
             "filter_translated_title",
@@ -44,44 +47,51 @@ class FilterForm(forms.ModelForm):
     def __init__(self, *args, **kwargs):
         super(FilterForm, self).__init__(*args, **kwargs)
 
-        # 限制 agent 字段的选择项，只显示有效的 OpenAI agents
+        # Keep the filter's current agent selectable while it is being
+        # re-validated, or saving the filter would silently unset it.
         if "agent" in self.fields:
-            self.fields["agent"].queryset = OpenAIAgent.objects.filter(valid=True)
+            self.fields["agent"].queryset = OpenAIAgent.objects.filter(
+                Q(valid=True) | Q(pk=self.instance.agent_id)
+            )
             self.fields["agent"].empty_label = _("Select a valid OpenAI agent...")
 
-        # 如果是已创建的对象，设置默认值
-        instance = getattr(self, "instance", None)
-
-        if instance and instance.pk:
-            self.fields["target_field"].initial = []
-            if instance.filter_original_title:
-                self.fields["target_field"].initial.append("original_title")
-            if instance.filter_original_content:
-                self.fields["target_field"].initial.append("original_content")
-            if instance.filter_translated_title:
-                self.fields["target_field"].initial.append("translated_title")
-            if instance.filter_translated_content:
-                self.fields["target_field"].initial.append("translated_content")
+        if self.instance.pk:
+            self.fields["target_field"].initial = [
+                name
+                for name, _label in self.FIELD_CHOICES
+                if getattr(self.instance, f"filter_{name}")
+            ]
 
     def _process_target_field(self, instance):
-        # 清空之前的字段状态
-        instance.filter_original_title = False
-        instance.filter_original_content = False
-        instance.filter_translated_title = False
-        instance.filter_translated_content = False
-
-        # 获取选中的字段
         selected_fields = self.cleaned_data.get("target_field", [])
+        for name, _label in self.FIELD_CHOICES:
+            setattr(instance, f"filter_{name}", name in selected_fields)
 
-        # 根据选中的字段设置状态
-        if "original_title" in selected_fields:
-            instance.filter_original_title = True
-        if "original_content" in selected_fields:
-            instance.filter_original_content = True
-        if "translated_title" in selected_fields:
-            instance.filter_translated_title = True
-        if "translated_content" in selected_fields:
-            instance.filter_translated_content = True
+    def clean(self):
+        cleaned_data = super().clean()
+        if cleaned_data.get("skip_processing"):
+            if cleaned_data.get("filter_method") == Filter.AI_ONLY:
+                self.add_error(
+                    "skip_processing",
+                    _(
+                        "Only keywords can skip processing; "
+                        "choose a method that uses them."
+                    ),
+                )
+            # A translated field is empty until the entry is processed, so an
+            # Include filter on it would skip every entry forever.
+            if any(
+                field.startswith("translated_")
+                for field in cleaned_data.get("target_field") or []
+            ):
+                self.add_error(
+                    "skip_processing",
+                    _(
+                        "Skipping is decided before translation; "
+                        "untick the translated target fields."
+                    ),
+                )
+        return cleaned_data
 
     @transaction.atomic
     def _save_m2m(self):

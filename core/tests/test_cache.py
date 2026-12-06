@@ -246,6 +246,30 @@ class CacheTagTest(TestCase):
 
         self.assertIsNone(result)
 
+    def test_tag_feed_lists_newest_entries_first(self):
+        """A merged tag feed is ordered like a single feed: newest on top."""
+        from datetime import timedelta
+        from django.utils import timezone
+        from ..cache import generate_atom_feed, merge_feeds_into_one_atom
+        from ..models import Entry
+
+        now = timezone.now()
+        for index, feed in enumerate((self.feed1, self.feed2, self.feed1)):
+            Entry.objects.create(
+                feed=feed,
+                link=f"https://example.com/{index}",
+                original_title=f"entry-{index}",
+                pubdate=now - timedelta(hours=3 - index),
+            )
+
+        merged = merge_feeds_into_one_atom("test-tag", [self.feed1, self.feed2], "o")
+        self.assertEqual(
+            sorted(("entry-0", "entry-1", "entry-2"), key=merged.index),
+            ["entry-2", "entry-1", "entry-0"],
+        )
+        single = generate_atom_feed(self.feed1, "o")
+        self.assertLess(single.index("entry-2"), single.index("entry-0"))
+
     @patch("core.cache.merge_feeds_into_one_atom")
     def test_cache_tag_nonexistent_tag(self, mock_merge_feeds):
         """测试不存在标签的情况"""

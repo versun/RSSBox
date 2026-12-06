@@ -4,7 +4,7 @@ import math
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import MinValueValidator
-from django.db import models
+from django.db import close_old_connections, models
 from django.utils.translation import gettext_lazy as _
 from config import settings as app_settings
 from openai import OpenAI
@@ -58,16 +58,16 @@ class Agent(models.Model):
 
     def min_size(self) -> int:
         if hasattr(self, "max_characters"):
-            return self.max_characters * 0.7
+            return int(self.max_characters * 0.7)
         if hasattr(self, "max_tokens"):
-            return self.max_tokens * 0.7
+            return int(self.max_tokens * 0.7)
         return 0
 
     def max_size(self) -> int:
         if hasattr(self, "max_characters"):
-            return self.max_characters * 0.9
+            return int(self.max_characters * 0.9)
         if hasattr(self, "max_tokens"):
-            return self.max_tokens * 0.9
+            return int(self.max_tokens * 0.9)
         return 0
 
     def validate(self) -> bool:
@@ -210,10 +210,10 @@ class OpenAIAgent(Agent):
         return self.max_tokens
 
     def min_size(self) -> int:
-        return self.effective_chunk_limit() * 0.7
+        return int(self.effective_chunk_limit() * 0.7)
 
     def max_size(self) -> int:
-        return self.effective_chunk_limit() * 0.9
+        return int(self.effective_chunk_limit() * 0.9)
 
     def _init(self):
         timeout = (
@@ -233,60 +233,66 @@ class OpenAIAgent(Agent):
             ),
         )
 
+    def _build_messages(self, system_prompt: str, user_content: str) -> list[dict]:
+        """Build chat messages, merging system prompt when required by the model."""
+        if self.merge_system_prompt:
+            return [{"role": "user", "content": f"{system_prompt}\n\n{user_content}"}]
+        return [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ]
+
     def validate(self) -> bool:
-        if self.api_key:
-            try:
-                client = self._init()
-                # 应用速率限制
-                self._wait_for_rate_limit()
+        if not self.api_key:
+            self.log = f"{timezone.now()}: API key is empty"
+            self.valid = False
+            if self.pk is not None:
+                self.save(update_fields=["log", "valid"])
+            return False
 
-                system_prompt = "You must only reply with exactly one character: 1"
-                user_content = "1"
-                
-                # 根据 merge_system_prompt 的值决定消息格式
-                if self.merge_system_prompt:
-                    merged_content = f"{system_prompt}\n\n{user_content}"
-                    messages = [
-                        {"role": "user", "content": merged_content}
-                    ]
-                else:
-                    messages = [
-                        {
-                            "role": "system",
-                            "content": system_prompt,
-                        },
-                        {"role": "user", "content": user_content},
-                    ]
+        try:
+            client = self._init()
+            # 应用速率限制
+            self._wait_for_rate_limit()
 
-                res = client.with_options(
-                    max_retries=settings.OPENAI_API_MAX_RETRIES
-                ).chat.completions.create(
-                    model=self.model,
-                    messages=messages,
-                    # max_tokens=50,
-                    max_completion_tokens=50,
+            messages = self._build_messages(
+                "You must only reply with exactly one character: 1",
+                "1",
+            )
+
+            res = client.with_options(
+                max_retries=settings.OPENAI_API_MAX_RETRIES
+            ).chat.completions.create(
+                model=self.model,
+                messages=messages,
+                # max_tokens=50,
+                max_completion_tokens=50,
+            )
+            # 有些第三方源在key或url错误的情况下，并不会抛出异常代码，而是返回html广告，
+            # 此时访问 choices 会抛出异常，从而判定为无效。
+            res.choices[0].finish_reason
+            # 提交后台任务检测模型限制
+            if self.max_tokens == 0:
+                task_manager.submit_task(
+                    f"detect_model_limit_{self.model}_{self.id}",
+                    self.detect_model_limit,
+                    force=True,
                 )
-                # 有些第三方源在key或url错误的情况下，并不会抛出异常代码，而是返回html广告，因此添加该行。
-                fr = res.choices[0].finish_reason
-                # 提交后台任务检测模型限制
-                if self.max_tokens == 0:
-                    task_manager.submit_task(
-                        f"detect_model_limit_{self.model}_{self.id}",
-                        self.detect_model_limit,
-                        force=True,
-                    )
-                    logger.info(
-                        f"Submitted background task to detect model limit for {self.model}"
-                    )
-                self.log = ""
-                self.valid = True
-                return True
-            except Exception as e:
-                logger.error("OpenAIAgent validate ->%s", e)
-                self.log = f"{timezone.now()}: {str(e)}"
-                self.valid = False
-                return False
-            finally:
+                logger.info(
+                    f"Submitted background task to detect model limit for {self.model}"
+                )
+            self.log = ""
+            self.valid = True
+            return True
+        except Exception as e:
+            logger.error("OpenAIAgent validate ->%s", e)
+            self.log = f"{timezone.now()}: {str(e)}"
+            self.valid = False
+            return False
+        finally:
+            # update_fields is an UPDATE-only save, which raises on a
+            # never-saved instance; there is no row to write then anyway.
+            if self.pk is not None:
                 self.save(update_fields=["log", "valid"])
 
     def detect_model_limit(self, force=False) -> int:
@@ -294,77 +300,81 @@ class OpenAIAgent(Agent):
         if not force and self.max_tokens != 0:
             return self.max_tokens
 
-        initial_model = self.model
-        initial_max_tokens = self.max_tokens
+        close_old_connections()
+        try:
+            initial_model = self.model
+            initial_max_tokens = self.max_tokens
+            probe_messages = self._build_messages(
+                "You must only reply with exactly one character: 1",
+                "1",
+            )
 
-        # 二分搜索找到确切限制
-        def binary_search_limit(low, high):
-            """使用二分搜索找到确切的token限制"""
-            if high - low <= 256:  # 当范围足够小时，返回低值作为安全限制
-                return low
-
-            mid = (low + high) // 2
-
-            try:
-                # 应用速率限制
-                self._wait_for_rate_limit()
-                # 使用最小的测试内容减少token消耗
-                response = self._init().chat.completions.create(
-                    model=self.model,
-                    messages=[
-                        {
-                            "role": "system",
-                            "content": "You must only reply with exactly one character: 1",
-                        },
-                        {"role": "user", "content": "1"},
-                    ],
-                    # max_tokens=mid,
-                    max_completion_tokens=mid,
-                    temperature=0,  # 确保结果一致性
-                    stop=[",", "\n", " ", ".", "1"],
-                )
-                if response.choices[0].finish_reason == "stop":
-                    # 成功调用，尝试更高的限制
-                    return binary_search_limit(mid, high)
-
-            except Exception as e:
-                error_str = str(e).lower()
-                if any(
-                    keyword in error_str
-                    for keyword in ["maximum", "limit", "tokens", "context", "length"]
-                ):
-                    # 遇到限制错误，降低上限
-                    return binary_search_limit(low, mid)
-                else:
-                    # 其他错误（如API错误），使用保守值
-                    logger.warning(
-                        f"Detect model limit when non-limit error occurs: {e}"
-                    )
+            # 二分搜索找到确切限制
+            def binary_search_limit(low, high):
+                """使用二分搜索找到确切的token限制"""
+                if high - low <= 256:  # 当范围足够小时，返回低值作为安全限制
                     return low
 
-        # 直接使用二分搜索
-        final_limit = binary_search_limit(4096, 1000000)
-        self.max_tokens = final_limit
+                mid = (low + high) // 2
 
-        if self.pk is None:
+                try:
+                    # 应用速率限制
+                    self._wait_for_rate_limit()
+                    # 使用最小的测试内容减少token消耗
+                    response = self._init().chat.completions.create(
+                        model=self.model,
+                        messages=probe_messages,
+                        # max_tokens=mid,
+                        max_completion_tokens=mid,
+                        temperature=0,  # 确保结果一致性
+                        stop=[",", "\n", " ", ".", "1"],
+                    )
+                    if response.choices[0].finish_reason == "stop":
+                        # 成功调用，尝试更高的限制
+                        return binary_search_limit(mid, high)
+
+                except Exception as e:
+                    error_str = str(e).lower()
+                    if any(
+                        keyword in error_str
+                        for keyword in ["maximum", "limit", "tokens", "context", "length"]
+                    ):
+                        # 遇到限制错误，降低上限
+                        return binary_search_limit(low, mid)
+                    # 其他错误（如API错误），使用保守值
+                    logger.warning(f"Detect model limit when non-limit error occurs: {e}")
+
+                # 非限制类错误或响应不完整时，使用保守值
+                return low
+
+            # 直接使用二分搜索
+            final_limit = binary_search_limit(4096, 1000000)
+            self.max_tokens = final_limit
+
+            if self.pk is None:
+                return final_limit
+
+            updated = type(self).objects.filter(
+                pk=self.pk,
+                model=initial_model,
+                max_tokens=initial_max_tokens,
+            ).update(max_tokens=final_limit)
+            if updated:
+                return final_limit
+
+            current_max_tokens = (
+                type(self)
+                .objects.filter(pk=self.pk)
+                .values_list("max_tokens", flat=True)
+                .first()
+            )
+            if current_max_tokens is not None:
+                self.max_tokens = current_max_tokens
+                return current_max_tokens
+
             return final_limit
-
-        updated = type(self).objects.filter(
-            pk=self.pk,
-            model=initial_model,
-            max_tokens=initial_max_tokens,
-        ).update(max_tokens=final_limit)
-        if updated:
-            return final_limit
-
-        current_max_tokens = (
-            type(self).objects.filter(pk=self.pk).values_list("max_tokens", flat=True).first()
-        )
-        if current_max_tokens is not None:
-            self.max_tokens = current_max_tokens
-            return current_max_tokens
-
-        return final_limit
+        finally:
+            close_old_connections()
 
     def _wait_for_rate_limit(self):
         """等待直到满足速率限制条件"""
@@ -372,29 +382,22 @@ class OpenAIAgent(Agent):
             return  # 无速率限制
 
         # 生成基于当前分钟的缓存键
-        current_minute = datetime.datetime.now().strftime("%Y%m%d%H%M")
-        cache_key = f"openai_rate_limit_{self.id}_{current_minute}"
-
-        # 获取当前计数或初始化为0
+        now = datetime.datetime.now()
+        cache_key = f"openai_rate_limit_{self.id}_{now:%Y%m%d%H%M}"
         request_count = cache.get(cache_key, 0)
 
-        # 计算等待时间（如果超过限制）
         if request_count >= self.rate_limit_rpm:
-            # 计算到下一分钟开始的时间
-            now = datetime.datetime.now()
+            # 等到下一分钟开始（加一点缓冲确保时间窗口切换）
             next_minute = now.replace(second=0, microsecond=0) + datetime.timedelta(
                 minutes=1
             )
-            wait_seconds = (next_minute - now).total_seconds()
-
-            # 添加一点缓冲确保时间窗口切换
-            wait_seconds += 0.1
+            wait_seconds = (next_minute - now).total_seconds() + 0.1
             logger.info(f"Rate limit reached. Waiting {wait_seconds:.2f} seconds...")
             time.sleep(wait_seconds)
 
-            # 重置计数（新分钟开始）
-            cache.delete(cache_key)
-            return
+            # 本次请求计入新的一分钟
+            cache_key = f"openai_rate_limit_{self.id}_{next_minute:%Y%m%d%H%M}"
+            request_count = cache.get(cache_key, 0)
 
         # 增加计数并设置过期时间（确保在下一分钟开始时过期）
         cache.set(cache_key, request_count + 1, timeout=60)
@@ -710,13 +713,7 @@ class OpenAIAgent(Agent):
                         res_dict["billed_cache_keys"] = [leaf_cache_key]
                     return res_dict
 
-            if self.merge_system_prompt:
-                messages = [{"role": "user", "content": f"{system_prompt}\n\n{text}"}]
-            else:
-                messages = [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": text},
-                ]
+            messages = self._build_messages(system_prompt, text)
             input_tokens = prompt_tokens + text_token_count
             leaf_input_tokens = input_tokens
 
@@ -911,7 +908,9 @@ class OpenAIAgent(Agent):
             if _chunk_depth == 0:
                 self.log = f"{timezone.now()}: {str(e)}"
                 logger.error(f"{self.name}: {e}")
-                self.save(update_fields=["log"])
+                # See validate(): update_fields cannot save a new row.
+                if self.pk is not None:
+                    self.save(update_fields=["log"])
             raise
 
         res_dict = {"text": result_text, "tokens": tokens}
@@ -957,7 +956,6 @@ class OpenAIAgent(Agent):
         **kwargs,
     ) -> dict:
         logger.info(f">>> Start Digesting [{digest_name}]-{date}")
-        # prompt = system_prompt + settings.output_format_for_digest_prompt
         return self.completions(text, system_prompt=system_prompt, **kwargs)
 
     def filter(self, text: str, system_prompt: str, **kwargs) -> dict:
@@ -994,6 +992,7 @@ class DeepLAgent(Agent):
         "Indonesian": "ID",
         "Italian": "IT",
         "Hungarian": "HU",
+        "Norwegian Bokmal": "NB",
         "Norwegian Bokmål": "NB",
         "Dutch": "NL",
         "Polish": "PL",
@@ -1025,18 +1024,23 @@ class DeepLAgent(Agent):
             is_valid = False
         finally:
             self.valid = is_valid
-            self.save()
+            # See OpenAIAgent.validate: update_fields cannot save a new row.
+            if self.pk is not None:
+                self.save(update_fields=["log", "valid"])
         return is_valid
 
     def translate(self, text: str, target_language: str, **kwargs) -> dict:
-        logger.info(">>> DeepL Translate [%s]: %s", target_language, text)
-        target_code = self.language_code_map.get(target_language, None)
+        # Log a prefix only: the full article would flood (and leak into)
+        # the log on every call.
+        logger.info(">>> DeepL Translate [%s]: %s", target_language, text[:50])
+        target_code = self.language_code_map.get(target_language)
         translated_text = ""
+        if target_code is None:
+            logger.error(
+                "DeepLTranslator->Not support target language: %s", target_language
+            )
+            return {"text": "", "characters": len(text)}
         try:
-            if target_code is None:
-                logger.error(
-                    "DeepLTranslator->Not support target language:%s", target_language
-                )
             translator = self._init()
             resp = translator.translate_text(
                 text,
@@ -1047,10 +1051,10 @@ class DeepLAgent(Agent):
             )
             translated_text = resp.text
         except Exception as e:
-            logger.error("DeepLTranslator->%s: %s", e, text)
+            logger.error("DeepLTranslator->%s: %s", e, text[:50])
             self.log = f"{timezone.now()}: {str(e)}"
-        finally:
-            self.save()
+            if self.pk is not None:
+                self.save(update_fields=["log"])
         return {"text": translated_text, "characters": len(text)}
 
 
@@ -1089,13 +1093,11 @@ class LibreTranslateAgent(Agent):
         "Indonesian": "id",
         "Polish": "pl",
         "Hungarian": "hu",
+        "Norwegian Bokmal": "nb",
         "Norwegian Bokmål": "nb",
         "Swedish": "sv",
         "Turkish": "tr",
     }
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
 
     # --------------------------------
     # API Methods
@@ -1116,7 +1118,14 @@ class LibreTranslateAgent(Agent):
             if self.api_key:
                 query_params["api_key"] = self.api_key
 
-            data = parse.urlencode(query_params).encode("utf-8")
+            # GET carries no body on most servers: its parameters (including
+            # api_key) belong in the query string or they never arrive.
+            if method.upper() == "GET":
+                if query_params:
+                    full_url = f"{full_url}?{parse.urlencode(query_params)}"
+                data = None
+            else:
+                data = parse.urlencode(query_params).encode("utf-8")
             req = request.Request(full_url, data=data, method=method)
             req.add_header("accept", "application/json")
             req.add_header("Content-Type", "application/x-www-form-urlencoded")
@@ -1159,19 +1168,22 @@ class LibreTranslateAgent(Agent):
             is_valid = False
         finally:
             self.valid = is_valid
-            self.save()
+            # See OpenAIAgent.validate: update_fields cannot save a new row.
+            if self.pk is not None:
+                self.save(update_fields=["log", "valid"])
         return is_valid
 
     def translate(self, text: str, target_language: str, **kwargs) -> dict:
         target_code = self.language_map.get(target_language)
         if not target_code:
-            self.log += (
+            self.log = (
                 f"{timezone.now()}: Not support target language: {target_language}"
             )
             logger.error(
                 f"LibreTranslateAgent->Not support target language: {target_language}"
             )
-            self.save()
+            if self.pk is not None:
+                self.save(update_fields=["log"])
             return {"text": "", "characters": 0}
 
         try:
@@ -1182,7 +1194,8 @@ class LibreTranslateAgent(Agent):
         except Exception as e:
             logger.error("LibreTranslateAgent->: %s", str(e))
             self.log = f"{timezone.now()}: {str(e)}"
-            self.save()
+            if self.pk is not None:
+                self.save(update_fields=["log"])
             return {"text": "", "characters": 0}
 
     class Meta:
@@ -1202,6 +1215,9 @@ class TestAgent(Agent):
         verbose_name_plural = "Test"
 
     def validate(self) -> bool:
+        self.valid = True
+        if self.pk is not None:
+            self.save(update_fields=["valid"])
         return True
 
     def translate(self, text: str, target_language: str, **kwargs) -> dict:

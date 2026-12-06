@@ -22,7 +22,7 @@
     <br /><label>{% trans "Max Posts" %}</label><br />
     <input type="radio" name="max_posts" value="Keep" checked required>{% trans " Keep Original" %}<br />
     <input type="radio" name="max_posts" value="True" required>{% trans " Change to " %}
-    <input type="number" name="max_posts_value" value="20" required><br />
+    <input type="number" name="max_posts_value" value="20" min="0" required><br />
 
     <br /><label>{% trans "Target Language" %}</label><br />
     <input type="radio" name="target_language" value="Keep" checked required>{% trans " Keep Original" %}<br />
@@ -78,7 +78,7 @@
     <br /><label>{% trans "Summary Detail" %}</label><br />
     <input type="radio" name="summary_detail" value="Keep" checked required>{% trans " Keep Original" %}<br />
     <input type="radio" name="summary_detail" value="True" required>{% trans " Change to " %}
-    <input type="number" name="summary_detail_value" value="0.0" required><br />
+    <input type="number" name="summary_detail_value" value="0.0" min="0" max="1" step="0.1" required><br />
 
     <br /><label>{% trans "Addtional Prompt" %}</label><br />
     <input type="radio" name="additional_prompt" value="Keep" checked required>{% trans " Keep Original" %}<br />

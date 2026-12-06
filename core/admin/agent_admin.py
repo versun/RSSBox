@@ -3,12 +3,10 @@ from django.apps import apps
 from django.contrib import admin
 from django.utils.translation import gettext_lazy as _
 from django.conf import settings
-from django.utils.html import format_html, mark_safe
-from django.shortcuts import redirect
 from django.db import transaction, close_old_connections
 from core.models.agent import OpenAIAgent, DeepLAgent, LibreTranslateAgent, TestAgent
 from core.forms import OpenAIAgentForm
-from utils.modelAdmin_utils import status_icon
+from utils.modelAdmin_utils import render_log, status_icon
 from core.admin import core_admin_site
 from core.tasks.task_manager import task_manager
 
@@ -23,10 +21,6 @@ def validate_agent_by_id(model_label: str, agent_id: int):
     close_old_connections()
     try:
         model = apps.get_model(model_label)
-        if model is None:
-            logger.error("Unknown model label for validation task: %s", model_label)
-            return False
-
         agent = model.objects.filter(pk=agent_id).first()
         if agent is None:
             logger.warning(
@@ -42,33 +36,28 @@ def validate_agent_by_id(model_label: str, agent_id: int):
 
 
 class AgentAdmin(admin.ModelAdmin):
-    # get_model_perms = lambda self, request: {}  # 不显示在admin页面
     def save_model(self, request, obj, form, change):
         logger.info("Call save_model: %s", obj)
 
-        try:
-            obj.valid = None
-            obj.save()
+        obj.valid = None
+        obj.save()
 
-            model_label = obj._meta.label_lower
-            task_name = f"validate_agent_{obj.id}"
-            agent_id = obj.id
+        model_label = obj._meta.label_lower
+        agent_id = obj.id
+        # Ids repeat across the agent tables, and task_manager drops a task
+        # whose name is already pending.
+        task_name = f"validate_agent_{model_label}_{agent_id}"
 
-            def submit_validation_task():
-                try:
-                    task_manager.submit_task(
-                        task_name, validate_agent_by_id, model_label, agent_id
-                    )
-                except Exception as e:
-                    logger.error("Error in agent: %s", e)
-                    obj.__class__.objects.filter(pk=agent_id).update(valid=False)
+        def submit_validation_task():
+            try:
+                task_manager.submit_task(
+                    task_name, validate_agent_by_id, model_label, agent_id
+                )
+            except Exception as e:
+                logger.error("Error in agent: %s", e)
+                obj.__class__.objects.filter(pk=agent_id).update(valid=False)
 
-            transaction.on_commit(submit_validation_task)
-        except Exception as e:
-            obj.valid = False
-            logger.error("Error in agent: %s", e)
-            obj.save()
-        return redirect("/core/agent")
+        transaction.on_commit(submit_validation_task)
 
     def is_valid(self, obj):
         return status_icon(obj.valid)
@@ -83,24 +72,9 @@ class AgentAdmin(admin.ModelAdmin):
 
     masked_api_key.short_description = "API Key"
 
-    def delete_model(self, request, obj):
-        super().delete_model(request, obj)
-        # 重定向到指定URL
-        return redirect("/core/agent")
-
     @admin.display(description=_("Log"))
     def show_log(self, obj):
-        return format_html(
-            """
-            <details>
-                <summary>show</summary>
-                <div style="max-height: 200px; overflow: auto;">
-                    {0}
-                </div>
-            </details>
-            """,
-            mark_safe(obj.log),
-        )
+        return render_log(obj.log)
 
 
 class OpenAIAgentAdmin(AgentAdmin):
@@ -137,7 +111,6 @@ class OpenAIAgentAdmin(AgentAdmin):
                     "advanced_params",
                     "custom_headers",
                     "rate_limit_rpm",
-                    # "show_max_tokens",
                     "max_tokens",
                     "max_chunk_tokens",
                     "request_timeout",

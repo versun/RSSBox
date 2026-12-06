@@ -161,7 +161,10 @@ class ManualFetchFeedTests(SimpleTestCase):
     VALID_FEED = "<rss version='2.0'><channel><title>t</title></channel></rss>"
 
     def _response(self, status=200, text=VALID_FEED):
+        # manual_fetch_feed parses the byte payload so feedparser can run
+        # its own encoding detection; the mock has to provide it too.
         response = mock.Mock(status_code=status, text=text)
+        response.content = text.encode("utf-8")
         response.raise_for_status = mock.Mock()
         return response
 

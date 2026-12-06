@@ -16,7 +16,6 @@ from pathlib import Path
 import sys
 import tomllib
 
-# from django.utils.crypto import get_random_string
 from django.core.management.utils import get_random_secret_key
 
 SITE_URL = os.environ.get("SITE_URL", "http://localhost:8000")
@@ -73,7 +72,6 @@ CSRF_TRUSTED_ORIGINS = os.environ.get("CSRF_TRUSTED_ORIGINS", "http://*").split(
 INTERNAL_IPS = [
     "127.0.0.1",
 ]
-SECURE_BROWSER_XSS_FILTER = True
 SECURE_CONTENT_TYPE_NOSNIFF = True
 SECURE_REFERRER_POLICY = "strict-origin-when-cross-origin"
 
@@ -288,7 +286,7 @@ LOGGING = {
             "level": LOG_LEVEL,
             "class": "logging.handlers.RotatingFileHandler",
             "filename": DATA_FOLDER / "app.log",
-            "maxBytes": 1024 * 1024 * 5,  # 10 MB
+            "maxBytes": 1024 * 1024 * 5,  # 5 MB
             "encoding": "utf-8",
             "backupCount": 2,
             "formatter": "verbose",

@@ -1,14 +1,12 @@
 from django.test import TestCase
 from django.utils import timezone
-from unittest.mock import patch, MagicMock, Mock
+from unittest.mock import patch, MagicMock
 from config import settings
 from django.db import IntegrityError
 from django.core.cache import cache
 import datetime
-import time
-import json
 import warnings
-from urllib import request, parse
+from urllib import parse
 
 from ..models import Feed, Entry, Filter, FilterResult, Tag
 from ..models.agent import (
@@ -1308,12 +1306,13 @@ class OpenAIAgentAdvancedTest(TestCase):
 
     @patch("core.models.agent.OpenAI")
     def test_validate_no_api_key(self, mock_openai):
-        """Test validate method when api_key is empty to cover line 106."""
+        """Empty api_key marks the agent invalid instead of staying None forever."""
         self.agent.api_key = ""
         result = self.agent.validate()
 
-        # Should return None (implicit) when no api_key
-        self.assertIsNone(result)
+        self.assertFalse(result)
+        self.agent.refresh_from_db()
+        self.assertFalse(self.agent.valid)
         mock_openai.assert_not_called()
 
     @patch("core.models.agent.OpenAI")
@@ -2364,7 +2363,7 @@ class AgentBaseClassTest(TestCase):
                 openai_agent.completions("test text", system_prompt="system")
             mock_save.assert_called_once_with(update_fields=["log"])
 
-    def test_min_size_with_max_characters(self):
+    def test_min_size_with_max_characters_deepl(self):
         """Test min_size method when agent has max_characters attribute."""
         # Create a DeepLAgent which has max_characters
         deepl_agent = DeepLAgent.objects.create(
@@ -2391,7 +2390,7 @@ class AgentBaseClassTest(TestCase):
         result = self.agent.min_size()
         self.assertEqual(result, 700.0)  # 1000 * 0.7
 
-    def test_max_size_with_max_characters(self):
+    def test_max_size_with_max_characters_deepl(self):
         """Test max_size method when agent has max_characters attribute."""
         deepl_agent = DeepLAgent.objects.create(
             name="DeepL Test", api_key="test_key", max_characters=1000

@@ -373,6 +373,41 @@ class SummaryConfigToleranceTests(TestCase):
             )
         self.assertEqual(summary, "s")
 
+    def test_only_the_newest_max_posts_entries_are_summarized(self):
+        """Older entries outside the max_posts window must never be paid for,
+        even once everything inside the window already has a summary."""
+        self.feed.max_posts = 2
+        self.feed.save()
+        now = timezone.now()
+        self.entry.pubdate = now
+        self.entry.save()
+        newer = Entry.objects.create(
+            feed=self.feed,
+            link="https://example.com/newer",
+            original_content="content",
+            pubdate=now - timedelta(hours=1),
+        )
+        old = [
+            Entry.objects.create(
+                feed=self.feed,
+                link=f"https://example.com/old{i}",
+                original_content="content",
+                pubdate=now - timedelta(days=i + 1),
+            )
+            for i in range(3)
+        ]
+        with patch("core.tasks.summarize_feeds.auto_retry") as r:
+            r.return_value = {"text": "s", "tokens": 3}
+            self.assertTrue(summarize_feed(self.feed))
+            self.assertTrue(summarize_feed(self.feed))
+        self.assertEqual(r.call_count, 2)
+        for entry in (self.entry, newer):
+            entry.refresh_from_db()
+            self.assertEqual(entry.ai_summary, "s")
+        for entry in old:
+            entry.refresh_from_db()
+            self.assertIsNone(entry.ai_summary)
+
 
 # ---------------------------------------------------------------------------
 # P2-5: fetch_article invalidates stale translation

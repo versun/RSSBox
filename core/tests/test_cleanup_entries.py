@@ -222,7 +222,9 @@ class CleanupEntriesCommandTests(TestCase):
 
         cleanup_feed_entries(self.feed)
 
-        # Should not delete any entries (negative values are treated as 0)
+        # Should not delete any entries: a negative limit is a
+        # misconfiguration, and emptying the feed would wipe the paid
+        # translations stored on the rows. Cleanup skips the feed instead.
         self.assertEqual(self.feed.entries.count(), 10)
 
 

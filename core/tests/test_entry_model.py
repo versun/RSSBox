@@ -22,8 +22,12 @@ class EntryModelTestCase(TestCase):
         )
         self.assertEqual(str(entry), "Test Article Title")
 
-        # Test with empty title
+        # Test with empty title: the admin needs a non-empty, non-None label
         entry_empty = Entry.objects.create(
             feed=self.feed, link="https://example.com/article2", original_title=""
         )
-        self.assertEqual(str(entry_empty), "")
+        self.assertEqual(str(entry_empty), f"Entry #{entry_empty.pk}")
+        entry_null = Entry.objects.create(
+            feed=self.feed, link="https://example.com/article3", original_title=None
+        )
+        self.assertEqual(str(entry_null), f"Entry #{entry_null.pk}")

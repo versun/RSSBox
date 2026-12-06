@@ -338,7 +338,7 @@ class HtmlPreviewRoutesTests(TestCase):
                 self.assertEqual(
                     response["Content-Type"], "application/xml; charset=utf-8"
                 )
-                body = b"".join(response.streaming_content).decode("utf-8")
+                body = response.content.decode("utf-8")
                 self.assertNotIn("xml-stylesheet", body)
                 self.assertNotIn("rss.xsl", body)
                 self.assertIn("翻译标题", body)

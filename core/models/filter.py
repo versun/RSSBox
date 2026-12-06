@@ -92,6 +92,20 @@ class Filter(models.Model):
         default=False,
         help_text="Apply filter to the translated content of the entry.",
     )
+    filter_link = models.BooleanField(
+        default=False,
+        help_text="Apply filter to the link (URL) of the entry.",
+    )
+    skip_processing = models.BooleanField(
+        _("Skip translation and summary"),
+        default=False,
+        help_text=_(
+            "Entries hidden by the keywords of this filter are also left out of "
+            "article fetching, translation and summary, so they cost nothing. "
+            "Only applies to filters attached to a feed; a tag that does not "
+            "apply feed filters still lists these entries, untranslated."
+        ),
+    )
     total_tokens = models.PositiveIntegerField(_("Tokens Cost"), default=0)
 
     def __str__(self):
@@ -116,6 +130,8 @@ class Filter(models.Model):
         # uicontains (core/lookups.py) folds Unicode case; SQLite LIKE only folds ASCII.
         query = models.Q()
         for keyword in keywords:
+            if self.filter_link:
+                query |= models.Q(link__uicontains=keyword)
             if self.filter_original_title:
                 query |= models.Q(original_title__uicontains=keyword)
             if self.filter_original_content:
@@ -147,6 +163,8 @@ class Filter(models.Model):
         try:
             # 缺失字段按空字符串处理，单个坏条目不能拖垮整个 feed
             json_data = {}
+            if self.filter_link:
+                json_data["link"] = entry.link or ""
             if self.filter_original_title:
                 json_data["original_title"] = entry.original_title or ""
             if self.filter_original_content:

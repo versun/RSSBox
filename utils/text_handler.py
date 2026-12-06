@@ -2,10 +2,24 @@ import functools
 import html as html_lib
 import math
 import re
-from typing import List
+from typing import List, Sequence
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 import tiktoken
 import html2text
+
+
+def cap_log_bytes(log: str | None, max_bytes: int) -> str | None:
+    """Tail-cap a log string at ``max_bytes`` UTF-8 bytes.
+
+    Truncating by characters would let multibyte text sail past the byte
+    budget; decoding with "ignore" never splits a character at the cut.
+    """
+    if not log:
+        return log
+    encoded = log.encode("utf-8", "replace")
+    if len(encoded) <= max_bytes:
+        return log
+    return encoded[-max_bytes:].decode("utf-8", "ignore")
 
 
 def clean_content(content: str | None) -> str:
@@ -27,18 +41,21 @@ def clean_content(content: str | None) -> str:
     h.drop_white_space = True
     h.ignore_mailto_links = True
 
-    # content = h.handle(h.handle(content)) #remove all \n
     content = h.handle(content)
     content = re.sub(r"\n\s*\n", "\n", content)
     return content
+
+
+@functools.lru_cache(maxsize=1)
+def _get_encoding():
+    return tiktoken.encoding_for_model("gpt-4o")
 
 
 # Thanks to https://github.com/openai/openai-cookbook/blob/main/examples/Summarizing_with_controllable_detail.ipynb
 @functools.lru_cache(maxsize=1024)
 def tokenize(text: str) -> List[int]:
     """Tokenize text with caching for frequent inputs"""
-    encoding = tiktoken.encoding_for_model("gpt-4o")
-    return encoding.encode(text)
+    return _get_encoding().encode(text)
 
 
 def get_token_count(text: str) -> int:
@@ -47,7 +64,7 @@ def get_token_count(text: str) -> int:
 
 
 def split_large_sentence(
-    sentence: str, max_tokens: int, delimiters: List[str] = [",", ";", " "]
+    sentence: str, max_tokens: int, delimiters: Sequence[str] = (",", ";", " ")
 ) -> List[str]:
     """
     Split a sentence that exceeds max_tokens using fallback delimiters
@@ -59,10 +76,9 @@ def split_large_sentence(
     chunks = []
     current_chunk = ""
     current_token_count = 0
-    encoding = tiktoken.encoding_for_model("gpt-4o")
 
     # 尝试按优先级使用不同的分隔符
-    for delimiter in delimiters:
+    for idx, delimiter in enumerate(delimiters):
         parts = sentence.split(delimiter)
         if len(parts) > 1:  # 找到有效的分隔符
             for i, part in enumerate(parts):
@@ -87,6 +103,7 @@ def split_large_sentence(
                 chunks.append(current_chunk)
 
             # 递归处理仍然过大的块
+            remaining_delimiters = delimiters[idx + 1 :]
             final_chunks = []
             for chunk in chunks:
                 if get_token_count(chunk) > max_tokens:
@@ -95,7 +112,7 @@ def split_large_sentence(
                         split_large_sentence(
                             chunk,
                             max_tokens,
-                            delimiters=delimiters[1:] if len(delimiters) > 1 else [],
+                            delimiters=remaining_delimiters,
                         )
                     )
                 else:
@@ -103,6 +120,7 @@ def split_large_sentence(
             return final_chunks
 
     # 没有找到合适的分隔符 - 按token数硬分割
+    encoding = _get_encoding()
     tokens = tokenize(sentence)
     chunks = []
     for i in range(0, len(tokens), max_tokens):
@@ -111,11 +129,37 @@ def split_large_sentence(
     return chunks
 
 
+def _split_sentences(text: str, split_chars: str) -> List[str]:
+    """Split after sentence delimiters; "".join(result) == text.
+
+    A "." only ends a sentence when whitespace follows, so "3.14" and
+    "example.com" stay whole. Whitespace after a delimiter stays with the
+    sentence it ends, which keeps line breaks when sentences are recombined.
+    """
+    sentences = []
+    start = i = 0
+    length = len(text)
+    while i < length:
+        char = text[i]
+        i += 1
+        if char not in split_chars:
+            continue
+        if char == "." and i < length and not text[i].isspace():
+            continue
+        while i < length and text[i].isspace():
+            i += 1
+        sentences.append(text[start:i])
+        start = i
+    if start < length:
+        sentences.append(text[start:])
+    return sentences
+
+
 def chunk_on_delimiter(
     input_string: str,
     max_tokens: int,
     delimiter: str = ".",
-    fallback_delimiters: List[str] = ["!", "?", "\n", ";", "。", "！", "？"],
+    fallback_delimiters: Sequence[str] = ("!", "?", "\n", ";", "。", "！", "？"),
 ) -> List[str]:
     """
     Chunk text into segments not exceeding max_tokens, preserving natural boundaries.
@@ -124,78 +168,43 @@ def chunk_on_delimiter(
         input_string: Text to chunk
         max_tokens: Maximum tokens per chunk
         delimiter: Primary sentence delimiter
-        fallback_delimiters: Secondary delimiters for splitting long sentences
+        fallback_delimiters: Secondary sentence delimiters
 
     Returns:
         List of text chunks
     """
-    # 空输入处理
     if not input_string.strip():
         return [""]
 
-    # 第一步：按主分隔符分割
-    sentences = []
-    current_sentence = ""
-
-    for char in input_string:
-        current_sentence += char
-        if char in delimiter + "".join(fallback_delimiters):
-            sentences.append(current_sentence)
-            current_sentence = ""
-
-    # 添加最后一句
-    if current_sentence:
-        sentences.append(current_sentence)
-
-    # 第二步：处理过长的句子
-    chunks = []
-    for sentence in sentences:
-        sentence = sentence.strip()
-        if not sentence:
+    pieces = []
+    for sentence in _split_sentences(
+        input_string, delimiter + "".join(fallback_delimiters)
+    ):
+        if not sentence.strip():
             continue
-
-        token_count = get_token_count(sentence)
-
-        if token_count <= max_tokens:
-            chunks.append(sentence)
+        if get_token_count(sentence.strip()) <= max_tokens:
+            pieces.append(sentence)
         else:
-            # 长句子需要进一步分割
-            chunks.extend(
-                split_large_sentence(
-                    sentence, max_tokens, delimiters=fallback_delimiters
-                )
-            )
+            # The sentence delimiters are already used up; fall back to
+            # commas and spaces before resorting to a hard token split.
+            pieces.extend(split_large_sentence(sentence, max_tokens))
 
-    # 第三步：组合小片段，确保不超过max_tokens
-    combined_chunks = []
+    chunks = []
     current_chunk = ""
     current_token_count = 0
+    for piece in pieces:
+        piece_token_count = get_token_count(piece.strip())
+        if current_chunk and current_token_count + piece_token_count > max_tokens:
+            chunks.append(current_chunk.strip())
+            current_chunk = ""
+            current_token_count = 0
+        current_chunk += piece
+        current_token_count += piece_token_count
 
-    for chunk in chunks:
-        chunk_token_count = get_token_count(chunk)
+    if current_chunk.strip():
+        chunks.append(current_chunk.strip())
 
-        # 如果当前块为空，直接添加
-        if not current_chunk:
-            current_chunk = chunk
-            current_token_count = chunk_token_count
-            continue
-
-        # 检查组合后是否超过限制
-        if current_token_count + chunk_token_count <= max_tokens:
-            current_chunk += (
-                " " + chunk if not current_chunk.endswith((" ", "\n")) else chunk
-            )
-            current_token_count += chunk_token_count
-        else:
-            combined_chunks.append(current_chunk)
-            current_chunk = chunk
-            current_token_count = chunk_token_count
-
-    # 添加最后一个块
-    if current_chunk:
-        combined_chunks.append(current_chunk)
-
-    return combined_chunks
+    return chunks
 
 
 def adaptive_chunking(
@@ -220,7 +229,7 @@ def adaptive_chunking(
     total_tokens = get_token_count(text)
 
     # 计算理想块大小
-    ideal_size = total_tokens // target_chunks
+    ideal_size = total_tokens // max(1, target_chunks)
     chunk_size = max(min_chunk_size, min(max_chunk_size, ideal_size))
 
     # 初始分块
@@ -576,68 +585,42 @@ def chunk_html(html: str, max_tokens: int) -> List[str]:
     return _pack_fragments(fragments, max_tokens, sep="\n")
 
 
+_SKIP_TAGS = (
+    "pre",
+    "code",
+    "script",
+    "style",
+    "head",
+    "title",
+    "meta",
+    "abbr",
+    "address",
+    "samp",
+    "kbd",
+    "bdo",
+    "cite",
+    "dfn",
+    "iframe",
+)
+_SKIP_PATTERNS = (
+    re.compile(r"^http"),  # URL
+    re.compile(r"^[^@]+@[^@]+\.[^@]+$"),  # 电子邮件
+    re.compile(r"^[\d\W]+$"),  # 纯数字或者数字和符号的组合
+)
+
+
 def should_skip(element):
-    skip_tags = [
-        "pre",
-        "code",
-        "script",
-        "style",
-        "head",
-        "title",
-        "meta",
-        "abbr",
-        "address",
-        "samp",
-        "kbd",
-        "bdo",
-        "cite",
-        "dfn",
-        "iframe",
-    ]
     if isinstance(element, Comment):
         return True
-    if element.find_parents(skip_tags):
+    if element.find_parents(_SKIP_TAGS):
         return True
 
     # check if the element class is katex for MathMl
     if element.find_parent("span", class_="katex"):
         return True
 
-    # 使用正则表达式来检查元素是否为数字、URL、电子邮件或包含特定符号
-    skip_patterns = [
-        r"^http",  # URL
-        r"^[^@]+@[^@]+\.[^@]+$",  # 电子邮件
-        r"^[\d\W]+$",  # 纯数字或者数字和符号的组合
-    ]
-
-    for pattern in skip_patterns:
-        if re.match(pattern, element.get_text(strip=True)):
-            return True
-
-    return False
-
-
-def unwrap_tags(soup) -> str:
-    tags_to_unwrap = [
-        "i",
-        "a",
-        "strong",
-        "b",
-        "em",
-        "span",
-        "sup",
-        "sub",
-        "mark",
-        "del",
-        "ins",
-        "u",
-        "s",
-        "small",
-    ]
-    for tag_name in tags_to_unwrap:
-        for tag in soup.find_all(tag_name):
-            tag.unwrap()
-    return str(soup)
+    text = element.get_text(strip=True)
+    return any(pattern.match(text) for pattern in _SKIP_PATTERNS)
 
 
 def set_translation_display(

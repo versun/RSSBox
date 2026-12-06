@@ -12,7 +12,9 @@ from django.db import close_old_connections
 from django.utils import timezone
 from core.models import Feed, TranslationChunkCache
 
-current_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time()))
+def _current_time() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +35,7 @@ class Command(BaseCommand):
             except BlockingIOError:
                 self.stdout.write(
                     self.style.WARNING(
-                        f"{current_time}: Cleanup process is already running. Exiting."
+                        f"{_current_time()}: Cleanup process is already running. Exiting."
                     )
                 )
                 sys.exit(0)
@@ -48,7 +50,7 @@ class Command(BaseCommand):
                 cleanup_all_feeds()
                 self.stdout.write(
                     self.style.SUCCESS(
-                        f"{current_time}: Successfully cleaned up all feeds"
+                        f"{_current_time()}: Successfully cleaned up all feeds"
                     )
                 )
             except Exception as e:
@@ -61,8 +63,18 @@ def cleanup_feed_entries(feed: Feed):
     """Remove entries beyond the feed's max_posts limit"""
     try:
         close_old_connections()
-        total_entries = feed.entries.count()
 
+        if feed.max_posts < 0:
+            # A negative limit is a misconfiguration, not a request to empty
+            # the feed: deleting every row would wipe the paid translations
+            # stored on them. Skip and let the admin fix the value.
+            logger.warning(
+                f"Skipping cleanup for {feed.name}: negative max_posts "
+                f"({feed.max_posts})"
+            )
+            return
+
+        total_entries = feed.entries.count()
         if total_entries <= feed.max_posts:
             return
 
@@ -103,11 +115,11 @@ def cleanup_all_feeds():
 
             if processed % 10 == 0:
                 logger.info(
-                    f"{current_time}: Processing feed {processed}/{total_feeds}"
+                    f"{_current_time()}: Processing feed {processed}/{total_feeds}"
                 )
                 close_old_connections()  # Close connections after processing batch
 
-        logger.info(f"{current_time}: Completed cleanup for {total_feeds} feeds")
+        logger.info(f"{_current_time()}: Completed cleanup for {total_feeds} feeds")
 
         # Also prune expired chunk translation caches so orphaned rows never accumulate.
         ttl = getattr(settings, "CHUNK_CACHE_TTL_SECONDS", 60 * 60 * 72)

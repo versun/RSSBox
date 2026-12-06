@@ -8,6 +8,7 @@ from urllib.request import BaseHandler
 from django.conf import settings
 from django.utils import timezone
 from core.models import Feed, Entry
+from core.tasks.utils import extract_content_from_entry, reset_entry_task_states
 from typing import Dict
 import feedparser
 from fake_useragent import UserAgent
@@ -47,10 +48,23 @@ def get_fetch_user_agent() -> str:
     return _user_agent_generator().random.strip()
 
 
+_FETCH_METADATA_FIELDS = (
+    "subtitle",
+    "language",
+    "author",
+    "link",
+    "pubdate",
+    "updated",
+    "last_fetch",
+    "etag",
+)
+
+
 def handle_single_feed_fetch(feed: Feed):
     """
     Fetch feeds and update entries with batch processing optimization.
     """
+    update_fields = ["fetch_status", "log"]
     try:
         feed.fetch_status = None
         etag = (feed.etag or "") if feed.max_posts <= feed.entries.count() else ""
@@ -64,14 +78,15 @@ def handle_single_feed_fetch(feed: Feed):
             return
 
         latest_feed = fetch_results.get("feed")
-        _update_feed_metadata(feed, latest_feed)
+        name_updated = _update_feed_metadata(feed, latest_feed)
+        update_fields.extend(_FETCH_METADATA_FIELDS)
+        if name_updated:
+            update_fields.append("name")
 
-        # Update entries
-
-        if not getattr(latest_feed, "entries", None):
-            return
-
-        _process_feed_entries(feed, latest_feed.entries)
+        # An empty feed is still a completed fetch; returning early here left
+        # fetch_status at None ("in progress") forever.
+        if getattr(latest_feed, "entries", None):
+            _process_feed_entries(feed, latest_feed.entries)
 
         feed.fetch_status = True
         feed.log = f"{timezone.now()} Fetch Completed <br>"
@@ -80,7 +95,10 @@ def handle_single_feed_fetch(feed: Feed):
         feed.fetch_status = False
         feed.log = f"{timezone.now()} {str(e)}<br>"
     finally:
-        feed.save()
+        # The feed object can be minutes old by now (queued behind other
+        # feeds); write back only what the fetch actually produced so a
+        # concurrent admin edit (e.g. a rename) or token bill is not overwritten.
+        feed.save(update_fields=update_fields)
 
 
 def convert_struct_time_to_datetime(time_str):
@@ -99,12 +117,10 @@ def manual_fetch_feed(url: str, etag: str = "", user_agent: str = "") -> Dict:
     update = False
     feed = {}
     error = None
-    response = None
     # If-None-Match is only sent with a real value: feed.etag is nullable in
     # the DB, and httpx rejects a None header value before the request even
     # leaves the process.
     headers = {
-        #'If-Modified-Since': modified,
         "User-Agent": user_agent or get_fetch_user_agent(),
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.5",
@@ -154,7 +170,11 @@ def manual_fetch_feed(url: str, etag: str = "", user_agent: str = "") -> Dict:
                 )
 
             if response.status_code == 200:
-                feed = feedparser.parse(response.text)
+                # Parse bytes, not text: httpx decodes with the response
+                # headers only, so a feed whose encoding lives in the XML
+                # declaration (e.g. ISO-8859-1) would already be mojibake.
+                # feedparser runs its own encoding detection on bytes.
+                feed = feedparser.parse(response.content)
                 update = True
             elif response.status_code == 304:
                 update = False
@@ -168,10 +188,9 @@ def manual_fetch_feed(url: str, etag: str = "", user_agent: str = "") -> Dict:
     except Exception as e:
         error = f"Error while requesting {url}: {str(e)}"
 
-    if feed:
-        if feed.bozo and not feed.entries:
-            logger.warning("Get feed %s %s", url, feed.get("bozo_exception"))
-            error = feed.get("bozo_exception")
+    if feed and feed.bozo and not feed.entries:
+        logger.warning("Get feed %s %s", url, feed.get("bozo_exception"))
+        error = str(feed.get("bozo_exception") or "Feed could not be parsed")
 
     return {
         "feed": feed,
@@ -207,16 +226,13 @@ def fetch_feed(url: str, etag: str = "") -> Dict:
                 feed.bozo,
                 feed.get("bozo_exception"),
             )
-            results = manual_fetch_feed(url, etag, user_agent=agent)
-            return results
-        else:
-            return {
-                "feed": feed,
-                "update": True,
-                "error": None,
-            }
+            return manual_fetch_feed(url, etag, user_agent=agent)
+        return {
+            "feed": feed,
+            "update": True,
+            "error": None,
+        }
     except Exception as e:
-        # logger.warning(f"Failed to fetch feed {url}: {str(e)}")
         return {
             "feed": None,
             "update": False,
@@ -224,12 +240,13 @@ def fetch_feed(url: str, etag: str = "") -> Dict:
         }
 
 
-def _update_feed_metadata(feed, latest_feed):
-    """Update feed metadata"""
+def _update_feed_metadata(feed, latest_feed) -> bool:
+    """Update feed metadata; return True when the default placeholder name was replaced."""
     feed_name_is_the_default = (
         feed.name is None or feed.name == "Loading" or feed.name == "Empty"
     )
-    feed.name = latest_feed.feed.get("title") if feed_name_is_the_default else feed.name
+    if feed_name_is_the_default:
+        feed.name = latest_feed.feed.get("title")
     feed.subtitle = latest_feed.feed.get("subtitle")
     feed.language = latest_feed.feed.get("language")
     feed.author = latest_feed.feed.get("author") or "Unknown"
@@ -242,6 +259,7 @@ def _update_feed_metadata(feed, latest_feed):
     )
     feed.last_fetch = timezone.now()
     feed.etag = latest_feed.get("etag")
+    return feed_name_is_the_default
 
 
 def _serialize_enclosures(entry_data):
@@ -331,8 +349,6 @@ def _source_hash(content: str) -> str:
 
 def _prepare_entry_data(entry_data, feed):
     """Prepare entry data"""
-    from core.tasks.utils import extract_content_from_entry
-
     content = extract_content_from_entry(entry_data)
     guid = entry_data.get("id") or entry_data.get("link")
 
@@ -353,7 +369,9 @@ def _prepare_entry_data(entry_data, feed):
     }
 
 
-def _content_changed(feed, entry_values, old_content, old_summary, old_hash) -> bool:
+def _content_changed(
+    feed, entry_values, old_content, old_summary, old_hash, article_fetched=False
+) -> bool:
     """Did the publisher change the payload of an item we already store?
 
     With a fingerprint the answer is exact. Rows written before the column
@@ -361,7 +379,13 @@ def _content_changed(feed, entry_values, old_content, old_summary, old_hash) -> 
     article there, so it cannot be compared with the re-served payload.
     ``original_summary`` is still the publisher's own text, which keeps the
     upgrade pass free of both a mass re-translation and a missed update.
+
+    ``Entry.SOURCE_HASH_UNKNOWN`` marks a body an admin "redo" put back to
+    the feed summary. Unless an article was fetched again since, that body
+    is compared directly so the real payload comes back.
     """
+    if old_hash == Entry.SOURCE_HASH_UNKNOWN:
+        return not article_fetched and entry_values["original_content"] != old_content
     if old_hash is not None:
         return entry_values["source_hash"] != old_hash
     if feed.fetch_article:
@@ -393,27 +417,33 @@ def _process_feed_entries(feed, entries):
         guid: (
             pk,
             updated,
+            pubdate,
             original_title,
             original_content,
             original_summary,
             source_hash,
+            article_fetched,
         )
         for (
             guid,
             pk,
             updated,
+            pubdate,
             original_title,
             original_content,
             original_summary,
             source_hash,
+            article_fetched,
         ) in Entry.objects.filter(feed=feed).values_list(
             "guid",
             "pk",
             "updated",
+            "pubdate",
             "original_title",
             "original_content",
             "original_summary",
             "source_hash",
+            "article_fetched",
         )
     }
 
@@ -424,7 +454,7 @@ def _process_feed_entries(feed, entries):
             x.get("published_parsed") or x.get("updated_parsed") or time.gmtime(0)
         ),
         reverse=True,
-    )[: feed.max_posts]
+    )[: max(0, feed.max_posts)]
 
     seen_guids = set(existing_entries)
 
@@ -441,18 +471,29 @@ def _process_feed_entries(feed, entries):
             (
                 pk,
                 _old_updated,
+                old_pubdate,
                 old_title,
                 old_content,
                 old_summary,
                 old_source_hash,
+                old_article_fetched,
             ) = existing_entries[guid]
             # A publisher that stops serving <updated> should not erase
             # the timestamp we already have: needs_re_evaluation depends
             # on it and None permanently disables re-evaluation.
             refreshed_updated = entry_values["updated"] or _old_updated
+            # The same applies to the publish date: once served it is the
+            # permanent ordering key of the entry, and a payload that drops
+            # it must not silently un-date the row.
+            refreshed_pubdate = entry_values["pubdate"] or old_pubdate
             title_changed = entry_values["original_title"] != old_title
             content_changed = _content_changed(
-                feed, entry_values, old_content, old_summary, old_source_hash
+                feed,
+                entry_values,
+                old_content,
+                old_summary,
+                old_source_hash,
+                old_article_fetched,
             )
             refreshed = Entry(
                 pk=pk,
@@ -460,7 +501,7 @@ def _process_feed_entries(feed, entries):
                 guid=guid,
                 link=entry_values["link"],
                 author=entry_values["author"],
-                pubdate=entry_values["pubdate"],
+                pubdate=refreshed_pubdate,
                 updated=refreshed_updated,
                 original_title=entry_values["original_title"],
                 # Only a changed payload may replace what is stored: a
@@ -532,8 +573,6 @@ def _process_feed_entries(feed, entries):
             if field in cleared_stage_map
         ]
         if stages:
-            from core.tasks.utils import reset_entry_task_states
-
             reset_entry_task_states(
                 [row.pk for row in rows],
                 stages=stages,

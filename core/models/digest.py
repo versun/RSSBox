@@ -5,6 +5,7 @@ from config import settings
 import uuid
 
 from core.models.feed import Feed
+from utils.text_handler import cap_log_bytes
 from django.db.models.signals import post_delete
 from django.dispatch import receiver
 
@@ -151,57 +152,21 @@ class Digest(models.Model):
                 uuid.NAMESPACE_URL,
                 f"{self.name}:{self.target_language}:{settings.SECRET_KEY}",
             ).hex
-        super(Digest, self).save(*args, **kwargs)
+        if self.log:
+            self.log = cap_log_bytes(self.log, 4096)
         update_fields = kwargs.get("update_fields")
+        if update_fields is not None:
+            # Materialize iterators before super().save() can consume them.
+            update_fields = frozenset(update_fields)
+            kwargs["update_fields"] = update_fields
+        super(Digest, self).save(*args, **kwargs)
         if self.feed_id is not None and (
             update_fields is None
             or bool(
-                set(update_fields)
-                & {"name", "description", "slug", "target_language"}
+                update_fields & {"name", "description", "slug", "target_language"}
             )
         ):
             self.sync_digest_feed()
-
-    def should_generate_today(self):
-        """
-        Check if digest should be generated today based on last generation time and publish days.
-
-        Returns:
-            bool: True if digest should be generated, False otherwise
-        """
-        if not self.is_active:
-            return False
-
-        # Check if today is a publish day
-        if not self.is_publish_day():
-            return False
-
-        if not self.last_generated:
-            return True
-
-        today = timezone.now().date()
-        last_gen_date = self.last_generated.date()
-
-        return today > last_gen_date
-
-    def is_publish_day(self, date=None):
-        """
-        Check if the given date (or today) is a publish day for this digest.
-
-        Args:
-            date: datetime.date object, defaults to today
-
-        Returns:
-            bool: True if this is a publish day, False otherwise
-        """
-        if date is None:
-            date = timezone.now().date()
-
-        # Get weekday name (Monday, Tuesday, etc.)
-        weekday_name = date.strftime("%A").lower()
-
-        # Check if this day is in the publish_days list
-        return weekday_name in (self.publish_days or [])
 
     def get_publish_days_list(self):
         """
@@ -260,17 +225,9 @@ class Digest(models.Model):
             and self.last_generated >= start_date
         )
 
-        # 正确获取digest tags对应的feeds的entries
-        digest_tags = self.tags.all()
-        if not digest_tags.exists():
-            return Entry.objects.none()
-
-        # 获取所有相关feeds
-        related_feeds = [tag.feeds.all() for tag in digest_tags]
-        feed_ids = set()
-        for feeds in related_feeds:
-            feed_ids.update(feeds.values_list("id", flat=True))
-
+        feed_ids = set(
+            Feed.objects.filter(tags__in=self.tags.all()).values_list("id", flat=True)
+        )
         if not feed_ids:
             return Entry.objects.none()
 
@@ -280,14 +237,13 @@ class Digest(models.Model):
             else {"pubdate__gte": start_date, "pubdate__lte": end_date}
         )
 
-        # 从这些feeds获取entries
-        entries = (
+        # Summary preparation walks every entry's feed (and its summarizer);
+        # join them here instead of paying two queries per entry.
+        return (
             Entry.objects.filter(feed_id__in=feed_ids, **date_filter)
-            .distinct()
+            .select_related("feed__summarizer")
             .order_by("-pubdate")
         )
-
-        return entries
 
     def _digest_feed_url(self) -> str:
         return f"{settings.SITE_URL.rstrip('/')}/rss/digest/{self.slug}"

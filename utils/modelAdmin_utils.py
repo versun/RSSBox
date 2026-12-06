@@ -1,4 +1,7 @@
-from django.utils.html import format_html, mark_safe
+import re
+
+from django.utils.html import format_html, format_html_join, mark_safe
+from django.urls import reverse
 from django.contrib.contenttypes.models import ContentType
 from core.models import OpenAIAgent, DeepLAgent, LibreTranslateAgent, TestAgent
 
@@ -7,59 +10,64 @@ AGENT_MODELS = [OpenAIAgent, DeepLAgent, LibreTranslateAgent, TestAgent]
 
 
 def get_all_agent_choices():
-    """
-    获取所有代理选择项，包括翻译器和摘要引擎
-    :return: 包含翻译器和摘要引擎的选择项
-    """
-    content_types = {
-        model: ContentType.objects.get_for_model(model) for model in AGENT_MODELS
-    }
-
-    # Build all choices in one list comprehension
-    agent_choices = [
-        (f"{content_types[model].id}:{obj_id}", obj_name)
+    """Choices ("<content_type_id>:<object_id>", name) for every valid agent."""
+    return [
+        (f"{ContentType.objects.get_for_model(model).id}:{obj_id}", obj_name)
         for model in AGENT_MODELS
         for obj_id, obj_name in model.objects.filter(valid=True).values_list(
             "id", "name"
         )
     ]
-    return agent_choices
 
 
-def get_ai_agent_choices():
+def format_number(n):
+    """Compact count for change lists: 999, 1.5K, 2M."""
+    if n < 1000:
+        return str(n)
+    if n < 1000000:
+        return f"{n / 1000:.1f}K".replace(".0K", "K")
+    return f"{n / 1000000:.1f}M".replace(".0M", "M")
+
+
+def render_change_links(objects, url_name, prefix=""):
+    """One escaped change-page link per object, "-" when there is none."""
+    links = format_html_join(
+        mark_safe("<br>"),
+        "<a href='{}'>{}{}</a>",
+        ((reverse(url_name, args=[obj.pk]), prefix, obj.name) for obj in objects),
+    )
+    return links or "-"
+
+
+_LOG_LINE_BREAK = re.compile(r"<br\s*/?>|\n", re.IGNORECASE)
+
+
+def render_log(log):
+    """Collapsible log for a change list.
+
+    Log lines quote feed items, URLs and provider replies, so everything
+    between the line breaks the writers add is escaped.
     """
-    获取所有AI代理选择项
-    :return: 包含AI代理的选择项
-    """
-    content_types = {
-        model: ContentType.objects.get_for_model(model) for model in AGENT_MODELS
-    }
+    lines = [line.strip() for line in _LOG_LINE_BREAK.split(log or "")]
+    return format_html(
+        """
+        <details>
+            <summary>show</summary>
+            <div style="max-height: 200px; overflow: auto;">
+                {0}
+            </div>
+        </details>
+        """,
+        format_html_join(mark_safe("<br>"), "{}", ((line,) for line in lines if line)),
+    )
 
-    # Build all choices in one list comprehension
-    ai_agent_choices = [
-        (f"{content_types[model].id}:{obj_id}", obj_name)
-        for model in AGENT_MODELS
-        for obj_id, obj_name in model.objects.filter(
-            valid=True, is_ai=True
-        ).values_list("id", "name")
-    ]
-    return ai_agent_choices
+
+_STATUS_ICONS = {
+    None: mark_safe("<img src='/static/img/icon-loading.svg' alt='In Progress'>"),
+    True: mark_safe("<img src='/static/admin/img/icon-yes.svg' alt='Succeed'>"),
+    False: mark_safe("<img src='/static/admin/img/icon-no.svg' alt='Error'>"),
+}
 
 
 def status_icon(status):
-    match status:
-        case None:
-            return format_html(
-                "{}",
-                mark_safe("<img src='/static/img/icon-loading.svg' alt='In Progress'>")
-            )
-        case True:
-            return format_html(
-                "{}",
-                mark_safe("<img src='/static/admin/img/icon-yes.svg' alt='Succeed'>")
-            )
-        case False:
-            return format_html(
-                "{}",
-                mark_safe("<img src='/static/admin/img/icon-no.svg' alt='Error'>")
-            )
+    return _STATUS_ICONS.get(status)

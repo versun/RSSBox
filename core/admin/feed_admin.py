@@ -15,7 +15,12 @@ from core.actions import (
     clean_translated_content,
     clean_ai_summary,
 )
-from utils.modelAdmin_utils import status_icon
+from utils.modelAdmin_utils import (
+    format_number,
+    render_change_links,
+    render_log,
+    status_icon,
+)
 from core.tasks.task_manager import task_manager
 from core.tasks.utils import reset_entry_task_states_queryset
 from core.views import import_opml
@@ -102,7 +107,6 @@ class FeedAdmin(admin.ModelAdmin):
                     "fetch_article",
                     "show_log",
                 ),
-                # "description": "内容源的基本识别信息和限制设置"
             },
         ),
         # 内容处理组
@@ -162,8 +166,11 @@ class FeedAdmin(admin.ModelAdmin):
         """
         queryset = super().get_queryset(request)
         # 过滤掉 Digest Feed（显式外键或历史 author 标记）
-        return queryset.exclude(
-            models.Q(author="RSSBox Digest") | models.Q(digest__isnull=False)
+        return (
+            queryset.exclude(
+                models.Q(author="RSSBox Digest") | models.Q(digest__isnull=False)
+            )
+            .prefetch_related("filters", "tags", "translator")
         )
 
     def get_urls(self):
@@ -180,8 +187,9 @@ class FeedAdmin(admin.ModelAdmin):
     def changelist_view(self, request, extra_context=None):
         extra_context = extra_context or {}
         extra_context["import_opml_button"] = format_html(
-            '<a class="button" href="{}">导入OPML</a>',
+            '<a class="button" href="{}">{}</a>',
             reverse("admin:core_feed_import_opml"),
+            _("Import OPML"),
         )
         return super().changelist_view(request, extra_context=extra_context)
 
@@ -326,15 +334,6 @@ class FeedAdmin(admin.ModelAdmin):
         )
         logger.info(f"Submitted feed update task after commit: {task_id}")
 
-    @admin.display(description=_("Name"))
-    def show_name(self, obj):
-        return format_html(
-            "<a href='{0}'>{1}</a><br><sub>->{2}</sub>",
-            reverse("admin:core_feed_change", args=[obj.id]),
-            obj.name,
-            obj.target_language,
-        )
-
     @admin.display(description=_("Update Frequency"), ordering="update_frequency")
     def simple_update_frequency(self, obj):
         if obj.update_frequency <= 5:
@@ -397,21 +396,11 @@ class FeedAdmin(admin.ModelAdmin):
             html_content += f"✔️{_('Content')}<br>"
         if obj.summary:
             html_content += f"✔️{_('Summary')}<br>"
-        return format_html("{}", mark_safe(html_content))
+        return mark_safe(html_content)
 
     @admin.display(description=_("Log"))
     def show_log(self, obj):
-        return format_html(
-            """
-            <details>
-                <summary>show</summary>
-                <div style="max-height: 200px; overflow: auto;">
-                    {0}
-                </div>
-            </details>
-            """,
-            mark_safe(obj.log),
-        )
+        return render_log(obj.log)
 
     @admin.display(description=_("Fetch Info"))
     def fetch_info(self, obj):
@@ -430,16 +419,6 @@ class FeedAdmin(admin.ModelAdmin):
 
     @admin.display(description=_("Cost Info"))
     def cost_info(self, obj):
-        def format_number(n):
-            if n < 1000:
-                return str(n)
-            elif n < 1000000:
-                # 避免显示不必要的小数点
-                return f"{n / 1000:.1f}K".replace(".0K", "K")
-            else:
-                # 百万单位格式化
-                return f"{n / 1000000:.1f}M".replace(".0M", "M")
-
         return format_html(
             "<span>tokens:{}</span><br><span>characters:{}</span>",
             format_number(obj.total_tokens),
@@ -448,23 +427,11 @@ class FeedAdmin(admin.ModelAdmin):
 
     @admin.display(description=_("Filters"))
     def show_filters(self, obj):
-        if not obj.filters.exists():
-            return "-"
-        filters_html = "<br>".join(
-            f"<a href='{reverse('admin:core_filter_change', args=[f.id])}'>{f.name}</a>"
-            for f in obj.filters.all()
-        )
-        return format_html("{}", mark_safe(filters_html))
+        return render_change_links(obj.filters.all(), "admin:core_filter_change")
 
     @admin.display(description=_("tags"))
     def show_tags(self, obj):
-        if not obj.tags.exists():  # obj.tags 返回一个QuerySet对象，bool(obj.tags) 总是True，因为QuerySet对象总是被认为是True
-            return "-"
-        tags_html = "<br>".join(
-            f"<a href='{reverse('admin:core_tag_change', args=[t.id])}'>#{t.name}</a>"
-            for t in obj.tags.all()
-        )
-        return format_html("{}", mark_safe(tags_html))
+        return render_change_links(obj.tags.all(), "admin:core_tag_change", "#")
 
 
 core_admin_site.register(Feed, FeedAdmin)

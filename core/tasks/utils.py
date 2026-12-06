@@ -1,6 +1,8 @@
 from datetime import timedelta
 import logging
+import re
 import time
+import unicodedata
 
 import httpx
 from django.conf import settings
@@ -28,6 +30,59 @@ class TruncatedResponseError(RuntimeError):
     """
 
 
+class InvalidTranslationError(RuntimeError):
+    """The provider answered normally, but the text cannot be a translation."""
+
+
+# Targets whose script differs from Latin: a translation into them must
+# contain at least one character of that script.
+_TARGET_SCRIPTS = {
+    "Chinese Simplified": re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]"),
+    "Chinese Traditional": re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]"),
+    "Japanese": re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]"),
+    "Korean": re.compile(r"[\u1100-\u11ff\uac00-\ud7af]"),
+    "Russian": re.compile(r"[\u0400-\u04ff]"),
+}
+_LETTER = re.compile(r"[^\W\d_]")
+TITLE_MAX_EXPANSION = 5
+TITLE_MIN_ALLOWED_LENGTH = 200
+TITLE_SCRIPT_CHECK_MIN_LETTERS = 20
+
+
+def _visible_text(text) -> str:
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text or ""))
+
+
+def _letters_and_digits(text: str) -> str:
+    return "".join(ch for ch in text if ch.isalnum()).casefold()
+
+
+def title_rejection_reason(source, candidate, target_language) -> str | None:
+    """Why ``candidate`` is not accepted as a translation of the title ``source``.
+
+    Coarse checks for answers that are not a title at all. Passing them does
+    not prove the translation is right, and an unusual title can fail them:
+    a rejection goes through the normal retry budget, then pauses for review.
+    """
+    source = _visible_text(source)
+    candidate = _visible_text(candidate)
+    if len(candidate) > max(
+        TITLE_MIN_ALLOWED_LENGTH, TITLE_MAX_EXPANSION * len(source)
+    ):
+        return "suspicious_expansion"
+    script = _TARGET_SCRIPTS.get(target_language)
+    if (
+        script
+        # Brand names, codes and numbers legitimately come back unchanged,
+        # give or take the punctuation a translator normalises.
+        and _letters_and_digits(candidate) != _letters_and_digits(source)
+        and not script.search(candidate)
+        and len(_LETTER.findall(candidate)) >= TITLE_SCRIPT_CHECK_MIN_LETTERS
+    ):
+        return "target_script_mismatch"
+    return None
+
+
 # Errors that mean later AI results cannot be persisted either; the pipeline
 # should stop instead of paying for more calls.
 PERSISTENCE_ERRORS = (DatabaseError, PersistError)
@@ -49,6 +104,8 @@ def classify_ai_error(error: Exception) -> str:
         return "timeout"
     if isinstance(error, TruncatedResponseError):
         return "truncated"
+    if isinstance(error, InvalidTranslationError):
+        return "invalid_output"
     if isinstance(error, APIStatusError):
         if error.status_code == 429:
             return "rate_limit"
@@ -124,6 +181,11 @@ def auto_retry(
                 return result
             if isinstance(result, dict):
                 spent += result.get("tokens", 0)
+                # An empty answer can still carry cached chunks: their keys
+                # must ride along exactly like the exception path's, or the
+                # rows keep their unbilled balance and a later reuse of the
+                # cache bills those tokens a second time.
+                billed_cache_keys.update(result.get("billed_cache_keys") or ())
             error = RuntimeError("Translation or summary returned no text")
 
         logger.error(f"Attempt {attempt + 1} failed: {error!s}")
@@ -145,6 +207,19 @@ def extract_content_from_entry(entry_data):
     return entry_data.get("summary", "")
 
 
+def append_log(obj, message: str, max_bytes: int = 2048) -> None:
+    """Append ``message`` to ``obj.log``, tolerating NULL log fields.
+
+    Tail-caps the log at ``max_bytes``: the pipelines persist it with
+    ``bulk_update``/``save(update_fields=...)``, which never goes through
+    the truncation in the models' own ``save()``, so per-entry error lines
+    would otherwise grow the column without bound.
+    """
+    from utils.text_handler import cap_log_bytes
+
+    obj.log = cap_log_bytes(f"{obj.log or ''}{message}", max_bytes)
+
+
 def add_tokens(obj, tokens: int) -> None:
     """Atomically add ``tokens`` to ``obj.total_tokens`` (Feed, Digest, ...)."""
     if not tokens:
@@ -160,7 +235,8 @@ def record_spent_tokens(obj, error) -> None:
 
     ``completions()``/``auto_retry()`` attach the spent usage to the raised
     exception as ``tokens_used`` (and any cached chunk keys included in that
-    tally as ``billed_cache_keys``). Atomically updates ``obj.total_tokens``
+    tally as ``billed_cache_keys``); character-billed engines report
+    ``characters_used``. Atomically updates the totals on ``obj``
     and zeroes the unbilled balance on those chunk cache rows so retries never
     double-bill while crash recovery still accounts for unbilled chunks.
     Any failure here must not mask the original pipeline error.
@@ -168,21 +244,36 @@ def record_spent_tokens(obj, error) -> None:
     from core.models import TranslationChunkCache
 
     tokens = getattr(error, "tokens_used", 0)
+    characters = getattr(error, "characters_used", 0)
     billed_cache_keys = tuple(getattr(error, "billed_cache_keys", ()) or ())
-    if not tokens and not billed_cache_keys:
+    if not tokens and not characters and not billed_cache_keys:
         return
+    spent = {}
+    if tokens:
+        spent["total_tokens"] = tokens
+    if characters:
+        # Only Feed tracks characters; billing them anywhere else must not
+        # take the tokens and the chunk-cache zeroing down with it.
+        if hasattr(obj, "total_characters"):
+            spent["total_characters"] = characters
+        else:
+            logger.warning(
+                "Dropping %s characters_used: %s has no total_characters field",
+                characters,
+                type(obj).__name__,
+            )
     try:
         with transaction.atomic():
-            if tokens:
+            if spent:
                 type(obj).objects.filter(pk=obj.pk).update(
-                    total_tokens=F("total_tokens") + tokens
+                    **{field: F(field) + amount for field, amount in spent.items()}
                 )
             if billed_cache_keys:
                 TranslationChunkCache.objects.filter(
                     cache_key__in=billed_cache_keys
                 ).update(tokens=0)
-        if tokens:
-            obj.total_tokens += tokens
+        for field, amount in spent.items():
+            setattr(obj, field, getattr(obj, field) + amount)
     except Exception:
         logger.warning(
             "Could not record spent tokens for %s %s", type(obj).__name__, obj.pk

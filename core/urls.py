@@ -4,7 +4,6 @@ from . import views
 
 app_name = "core"
 urlpatterns = [
-    # path("filter/<str:name>", views.filter, name="filter"),
     path(
         "tag/proxy/<str:tag>",
         views.tag,

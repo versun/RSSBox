@@ -1,14 +1,12 @@
 import logging
 from urllib.parse import quote
 from django.utils.http import content_disposition_header
-from django.http import HttpResponse, StreamingHttpResponse, JsonResponse
-from django.utils.encoding import smart_str
+from django.http import HttpResponse, JsonResponse
 from django.utils import timezone
 from django.views.decorators.http import condition
 from .models import Feed, Tag, Digest
 from django.shortcuts import redirect, render, get_object_or_404
 from django.contrib import messages
-from django.core.files.uploadedfile import InMemoryUploadedFile
 from lxml import etree
 from django.utils.translation import gettext_lazy as _
 from feed2json import feed2json
@@ -137,15 +135,8 @@ def _make_response(
         response["Content-Security-Policy"] = PREVIEW_CSP
         response["Referrer-Policy"] = "no-referrer"
     else:
-        # 使用生成器函数实现流式传输
-        def stream_content():
-            chunk_size = 4096  # 每次发送4KB
-            for i in range(0, len(atom_feed), chunk_size):
-                yield atom_feed[i : i + chunk_size]
-
-        response = StreamingHttpResponse(
-            stream_content(),  # 使用生成器
-            content_type="application/xml; charset=utf-8",
+        response = HttpResponse(
+            atom_feed, content_type="application/xml; charset=utf-8"
         )
         response["Content-Disposition"] = content_disposition_header(
             as_attachment=False, filename=f"{filename}.xml"
@@ -180,13 +171,13 @@ def _get_digest_etag(request, slug: str, format="xml", **kwargs):
 def import_opml(request):
     if request.method == "POST":
         opml_file = request.FILES.get("opml_file")
-        if opml_file and isinstance(opml_file, InMemoryUploadedFile):
+        if opml_file:
             try:
                 # 直接读取字节数据（lxml 支持二进制解析）
                 opml_content = opml_file.read()
 
                 # 使用安全的 lxml 解析器解析 OPML
-                parser = etree.XMLParser(resolve_entities=False)
+                parser = etree.XMLParser(resolve_entities=False, no_network=True)
                 root = etree.fromstring(opml_content, parser=parser)
                 body = root.find("body")
 
@@ -199,14 +190,22 @@ def import_opml(request):
                     for outline in outlines:
                         # 检查是否为 feed（有 xmlUrl 属性）
                         if "xmlUrl" in outline.attrib:
-                            feed, created = Feed.objects.get_or_create(
-                                feed_url=outline.get("xmlUrl"),
-                                defaults={
-                                    "name": outline.get("title") or outline.get("text")
-                                },
+                            feed_url = outline.get("xmlUrl").strip()
+                            # feedparser also reads local paths; only take web URLs.
+                            if not feed_url.lower().startswith(("http://", "https://")):
+                                continue
+                            # Neither feed_url nor Tag.name is unique on its
+                            # own, so get_or_create could raise on duplicates.
+                            feed = Feed.objects.filter(
+                                feed_url=feed_url
+                            ).first() or Feed.objects.create(
+                                feed_url=feed_url,
+                                name=outline.get("title") or outline.get("text"),
                             )
                             if tag:
-                                tag_obj, _ = Tag.objects.get_or_create(name=tag)
+                                tag_obj = Tag.objects.filter(
+                                    name=tag
+                                ).first() or Tag.objects.create(name=tag)
                                 feed.tags.add(tag_obj)
                         # 处理嵌套结构（新类别）
                         elif outline.find("outline") is not None:
@@ -231,8 +230,6 @@ def import_opml(request):
 
 @condition(etag_func=_get_etag, last_modified_func=_get_modified)
 def rss(request, feed_slug, feed_type="t", format="xml"):
-    # Sanitize the feed_slug to prevent path traversal attacks
-    feed_slug = smart_str(feed_slug)
     try:
         # cache_rss does its own get-or-generate on the versioned key;
         # a pre-read here would only ever hit a pre-versioning stale key.
@@ -263,7 +260,6 @@ def rss(request, feed_slug, feed_type="t", format="xml"):
 
 
 def tag(request, tag: str, feed_type="t", format="xml"):
-    tag = smart_str(tag)
     if not Tag.objects.filter(slug=tag).exists():
         return HttpResponse(status=404)
 
@@ -352,7 +348,6 @@ def digest_view(request, slug, entry_id=None):
 @condition(etag_func=_get_digest_etag, last_modified_func=_get_digest_modified)
 def digest(request, slug, format="xml"):
     """Return digest as ATOM/JSON feed (or HTML preview with ?format=html)."""
-    slug = smart_str(slug)
     try:
         content = cache_digest(slug, format)
     except Exception as e:

@@ -9,6 +9,7 @@ from utils import text_handler
 from core.tasks.utils import (
     PERSISTENCE_ERRORS,
     PersistError,
+    append_log,
     auto_retry,
     get_entry_task_state_map,
     is_timeout_error,
@@ -51,21 +52,16 @@ def handle_feeds_summary(feeds: list):
             feed.translation_status = completed
             feed.translation_started_at = None
             message = "Summary Completed" if completed else "Summary incomplete; failed entries remain pending"
-            feed.log += f"{timezone.now()} {message} <br>"
+            append_log(feed, f"{timezone.now()} {message} <br>")
         except Exception as e:
             logger.error(f"Error in summarize_feed for feed {feed.name}: {str(e)}")
             feed.translation_status = False
             feed.translation_started_at = None
-            feed.log += f"{timezone.now()} {str(e)}<br>"
-        finally:
-            # Explicitly clean up reference
-            del feed
+            append_log(feed, f"{timezone.now()} {str(e)}<br>")
 
     Feed.objects.bulk_update(
         feeds, fields=["translation_status", "translation_started_at", "log"]
     )
-    # Clear the list after processing
-    del feeds
 
 
 def summarize_feed(
@@ -80,15 +76,12 @@ def summarize_feed(
     summarizer: Agent = None,
     entry_ids: list | None = None,
 ):
-    """
-    Generate content summary with memory optimizations.
-    """
+    """Summarize the feed's entries; return True when none is left pending."""
     summarizer = summarizer or feed.summarizer
     # Legacy rows can carry NULL or out-of-range values; clamp instead of
     # failing every summary for this feed.
     summary_detail = min(1.0, max(0.0, feed.summary_detail or 0.0))
     completed = True
-    entries = None
 
     try:
         state_map = get_entry_task_state_map(feed, "summary", entry_ids=entry_ids)
@@ -96,15 +89,21 @@ def summarize_feed(
 
         # 只处理前 feed.max_posts 条 entries; -id tie-break matches the
         # cleanup keep-set so equal pubdates can't diverge the window.
-        window_qs = (
-            feed.entries.select_related("feed")
-            .filter(ai_summary__isnull=True)
-            .order_by("-pubdate", "-id")
-        )
+        candidates = feed.processable_entries.order_by("-pubdate", "-id")
         if entry_ids is not None:
-            window_qs = window_qs.filter(pk__in=entry_ids)
+            window_pks = entry_ids
         else:
-            window_qs = window_qs[: feed.max_posts]
+            # Slice before filtering on ai_summary: otherwise every run moves
+            # on to the next max_posts older entries and pays for them too.
+            window_pks = list(
+                candidates.values_list("pk", flat=True)[: max(0, feed.max_posts)]
+            )
+        if not window_pks:
+            logger.info(f"No entries to summarize for feed: {feed.feed_url}")
+            return True
+        window_qs = candidates.select_related("feed").filter(
+            pk__in=window_pks, ai_summary__isnull=True
+        )
         total_entries = window_qs.count()
         if not total_entries:
             logger.info(f"No entries to summarize for feed: {feed.feed_url}")
@@ -178,7 +177,10 @@ def summarize_feed(
                     f"Aborting summary for feed {feed.feed_url} at entry {entry.original_title}: {e}"
                 )
                 completed = False
-                feed.log += f"{timezone.now()} Persistence failure, summary aborted at entry {entry.pk}: {e}<br>"
+                append_log(
+                    feed,
+                    f"{timezone.now()} Persistence failure, summary aborted at entry {entry.pk}: {e}<br>",
+                )
                 break
             except Exception as e:
                 record_spent_tokens(feed, e)
@@ -211,13 +213,15 @@ def summarize_feed(
                     str(e),
                 )
                 completed = False
-                feed.log += f"{timezone.now()} Summary failed for entry {entry.pk}: {str(e)}<br>"
+                append_log(
+                    feed,
+                    f"{timezone.now()} Summary failed for entry {entry.pk}: {str(e)}<br>",
+                )
     except Exception as e:
-        logger.error(f"Critical error summarizing feed {feed.feed_url}")
-        feed.log += f"{timezone.now()} Critical error: {str(e)}<br>"
+        logger.exception(f"Critical error summarizing feed {feed.feed_url}: {e}")
+        append_log(feed, f"{timezone.now()} Critical error: {str(e)}<br>")
         completed = False
-    finally:
-        logger.info(f"Completed summary process for feed: {feed.feed_url}")
+    logger.info(f"Completed summary process for feed: {feed.feed_url}")
     return completed
 
 
@@ -238,7 +242,7 @@ def _summarize_entry(
     billed_cache_keys_out: list | None = None,
 ) -> tuple[str, int]:
     """
-    Summarize a single entry with memory optimizations.
+    Summarize a single entry.
 
     Returns:
         tuple: (summary_text, tokens_used)
@@ -293,9 +297,6 @@ def _summarize_entry(
         initial_delimiter=chunk_delimiter,
     )
 
-    # Clean up original content
-    del content_text
-
     actual_chunks = len(text_chunks)
     entry_pk = getattr(entry, "pk", None)
 
@@ -324,7 +325,6 @@ def _summarize_entry(
         tokens = response.get("tokens", 0)
         if billed_cache_keys_out is not None and response.get("billed_cache_keys"):
             billed_cache_keys_out.extend(response["billed_cache_keys"])
-        del text_chunks
         return summary, tokens
 
     # Process chunks with context management and per-chunk resume caching
@@ -342,7 +342,7 @@ def _summarize_entry(
         if attempt_id:
             multi_chunk_cache_context["attempt_id"] = attempt_id
 
-    for chunk_idx, chunk in enumerate(text_chunks):
+    for chunk in text_chunks:
         # Prepare context
         context_parts = []
         if summarize_recursively and accumulated_summaries:
@@ -396,14 +396,8 @@ def _summarize_entry(
         if response.get("billed_cache_keys"):
             billed_cache_keys.extend(response["billed_cache_keys"])
 
-        # Clean up
-        del prompt, response
-        # Release the processed text without shifting the remaining chunks.
-        text_chunks[chunk_idx] = ""
-
     # Finalize summary
     final_summary = "\n\n".join(accumulated_summaries)
-    del accumulated_summaries
 
     if billed_cache_keys_out is not None and billed_cache_keys:
         billed_cache_keys_out.extend(dict.fromkeys(billed_cache_keys))

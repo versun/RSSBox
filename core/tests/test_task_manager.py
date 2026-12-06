@@ -707,6 +707,20 @@ class TaskManagerTestCase(TestCase):
         # Cleanup
         tm.shutdown()
 
+    def test_history_limit_never_evicts_unfinished_tasks(self):
+        """A pending task must keep its record: submit_task dedupes on it."""
+        tm = TaskManager(max_workers=1, max_task_history=2)
+        release = threading.Event()
+        try:
+            futures = [
+                tm.submit_task(f"blocked_{i}", release.wait, 5) for i in range(4)
+            ]
+            self.assertEqual(len(tm.list_tasks()), 4)
+            self.assertIs(tm.submit_task("blocked_0", release.wait, 5), futures[0])
+        finally:
+            release.set()
+            tm.shutdown()
+
     def test_future_cancellation_edge_cases(self):
         """Test Future cancellation edge cases."""
         # Test cancellation when future is already done

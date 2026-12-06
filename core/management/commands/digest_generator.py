@@ -12,8 +12,8 @@ class Command(BaseCommand):
     Django management command to generate AI digest content.
 
     Usage:
-        python manage.py generate_digests --publish-days monday    # Generate digests for Monday
-        python manage.py generate_digests --publish-days tuesday   # Generate digests for Tuesday
+        python manage.py digest_generator --publish-days monday    # Generate digests for Monday
+        python manage.py digest_generator --publish-days tuesday   # Generate digests for Tuesday
     """
 
     help = "Generate AI digest content for specified publish days"
@@ -68,14 +68,6 @@ class Command(BaseCommand):
 
         results = []
         for digest in digests:
-            # # Check if generation is needed
-            # if not digest.should_generate_today():
-            #     self.stdout.write(
-            #         self.style.WARNING(f'Skipping {digest.name} - already generated today or inactive')
-            #     )
-            #     continue
-
-            # Generate digest
             self.stdout.write(f"Generating digest: {digest.name}")
 
             try:
@@ -85,8 +77,7 @@ class Command(BaseCommand):
                 if result["success"]:
                     self.stdout.write(
                         self.style.SUCCESS(
-                            f'✓ Successfully generated "{digest.name}" '
-                            f"({result.get('articles_processed', 0)} articles processed)"
+                            f'✓ Successfully generated "{digest.name}"'
                         )
                     )
                     results.append(("success", digest.name))
@@ -111,7 +102,7 @@ class Command(BaseCommand):
         failed = len(results) - successful
 
         self.stdout.write("\n" + "=" * 50)
-        self.stdout.write(f"Generation Summary:")
+        self.stdout.write("Generation Summary:")
         self.stdout.write(f"  Successful: {successful}")
         self.stdout.write(f"  Failed: {failed}")
 

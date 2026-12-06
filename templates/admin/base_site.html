@@ -64,7 +64,12 @@
             .then((data) => {
                 const latestVersion = data.tag_name;
                 if (latestVersion !== currentVersion) {
-                    updateStatus.innerHTML = ` <a href="${data.html_url}" target="_blank">Latest version: ${latestVersion})</a>`;
+                    const link = document.createElement("a");
+                    link.href = "https://github.com/versun/rssbox/releases/latest";
+                    link.target = "_blank";
+                    link.rel = "noopener";
+                    link.textContent = `Latest version: ${latestVersion}`;
+                    updateStatus.replaceChildren(" ", link);
                 } else {
                     updateStatus.textContent = " Up to date";
                 }

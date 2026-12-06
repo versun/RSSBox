@@ -3,7 +3,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, Future
 from collections import OrderedDict
-from typing import Dict, Any, Optional, Callable, Union, List
+from typing import Dict, Any, Optional, Callable, List
 from enum import Enum
 
 logger = logging.getLogger(__name__)
@@ -94,7 +94,6 @@ class TaskManager:
             future = self.executor.submit(
                 self._wrap_task, task_name, task_fn, *args, **kwargs
             )
-            future.add_done_callback(self._make_done_callback(task_name))
             self.futures[task_name] = future
             logger.debug(f"Submitting task: {task_name}")
             return future
@@ -103,7 +102,8 @@ class TaskManager:
         """
         清理任务列表:
         1. 移除所有超过 max_age_seconds 的已结束任务。
-        2. 如果任务总数仍然超过 max_task_history，则从最旧的任务开始移除，直到满足数量限制。
+        2. 如果任务总数仍然超过 max_task_history，则从最旧的已结束任务开始移除。
+           未结束的任务不会被移除：submit_task 靠这些记录对同名任务去重。
         """
         with self.lock:
             # 1. 按时间清理
@@ -121,10 +121,16 @@ class TaskManager:
                 self.futures.pop(task_id, None)
 
             # 2. 按数量上限清理
-            while len(self.tasks) > self.max_task_history:
-                task_id, _ = self.tasks.popitem(last=False)
-                # 同时清理对应的Future映射
-                self.futures.pop(task_id, None)
+            overflow = len(self.tasks) - self.max_task_history
+            if overflow > 0:
+                finished = [
+                    task_id
+                    for task_id, task in self.tasks.items()
+                    if task["status"] in FINISHED_STATUSES
+                ]
+                for task_id in finished[:overflow]:
+                    del self.tasks[task_id]
+                    self.futures.pop(task_id, None)
 
     def _wrap_task(self, task_name: str, task_fn: Callable, *args, **kwargs) -> Any:
         """包装任务函数，添加状态管理"""
@@ -154,15 +160,6 @@ class TaskManager:
         finally:
             # 每次任务结束后尝试清理历史任务
             self._cleanup_tasks()
-
-    def _make_done_callback(self, task_name: str) -> Callable[[Future], None]:
-        def callback(future: Future) -> None:
-            try:
-                future.result()
-            except Exception:
-                pass
-
-        return callback
 
     def get_task_status(self, task_name: str) -> Dict[str, Any]:
         """获取任务状态"""
@@ -267,7 +264,7 @@ class TaskManager:
 
         with self.lock:
             # 取消所有未完成的任务
-            for task_name, future in self.futures.items():
+            for future in self.futures.values():
                 if not future.done():
                     future.cancel()
 

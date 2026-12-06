@@ -1,14 +1,11 @@
-import logging
 from urllib.parse import quote
 from django.contrib import admin
-from django.utils.html import format_html, mark_safe
+from django.utils.html import format_html
 from django.utils.translation import gettext_lazy as _
-from django.urls import reverse
 from core.models import Tag
 from core.admin import core_admin_site
 from core.actions import tag_force_update
-
-logger = logging.getLogger(__name__)
+from utils.modelAdmin_utils import render_change_links
 
 
 class TagAdmin(admin.ModelAdmin):
@@ -26,6 +23,9 @@ class TagAdmin(admin.ModelAdmin):
     fields = ["name", "filters", "apply_feed_filters", "show_url", "last_updated"]
     actions = [tag_force_update]
 
+    def get_queryset(self, request):
+        return super().get_queryset(request).prefetch_related("filters")
+
     def save_related(self, request, form, formsets, change):
         # The tag's filters M2M is written here; a tag whose filter set
         # changed renders a different merged feed, so its rendered cache
@@ -38,13 +38,7 @@ class TagAdmin(admin.ModelAdmin):
 
     @admin.display(description=_("Filters"))
     def show_filters(self, obj):
-        if not obj.filters.exists():
-            return "-"
-        filters_html = "<br>".join(
-            f"<a href='{reverse('admin:core_filter_change', args=[f.id])}'>{f.name}</a>"
-            for f in obj.filters.all()
-        )
-        return format_html("{}", mark_safe(filters_html))
+        return render_change_links(obj.filters.all(), "admin:core_filter_change")
 
     @admin.display(description="URL")
     def show_url(self, obj):

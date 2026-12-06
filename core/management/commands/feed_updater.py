@@ -16,7 +16,9 @@ from core.tasks.task_manager import task_manager
 from core.cache import cache_rss, cache_tag
 from core.models.filter import bump_cache_version
 
-current_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time()))
+def _current_time() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +37,9 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         target_frequency = options["frequency"]
         if not target_frequency:
-            self.stderr.write(f"{current_time}: Error: Frequency must be specified.")
+            self.stderr.write(
+                f"{_current_time()}: Error: Frequency must be specified."
+            )
             sys.exit(1)
 
         valid_frequencies = [
@@ -48,7 +52,7 @@ class Command(BaseCommand):
         ]
         if target_frequency not in valid_frequencies:
             self.stderr.write(
-                f"{current_time}: Error: Invalid frequency. Valid options: {', '.join(valid_frequencies)}"
+                f"{_current_time()}: Error: Invalid frequency. Valid options: {', '.join(valid_frequencies)}"
             )
             sys.exit(1)
 
@@ -66,7 +70,7 @@ class Command(BaseCommand):
             except BlockingIOError:
                 self.stdout.write(
                     self.style.WARNING(
-                        f"{current_time}: Another update process for frequency '{target_frequency}' is already running. Exiting."
+                        f"{_current_time()}: Another update process for frequency '{target_frequency}' is already running. Exiting."
                     )
                 )
                 sys.exit(0)
@@ -85,13 +89,13 @@ class Command(BaseCommand):
                 if ok is False:
                     self.stderr.write(
                         self.style.WARNING(
-                            f"{current_time}: Finished with failed feeds for frequency: {target_frequency}"
+                            f"{_current_time()}: Finished with failed feeds for frequency: {target_frequency}"
                         )
                     )
                     sys.exit(2)
                 self.stdout.write(
                     self.style.SUCCESS(
-                        f"{current_time}: Successfully updated feeds for frequency: {target_frequency}"
+                        f"{_current_time()}: Successfully updated feeds for frequency: {target_frequency}"
                     )
                 )
             except Exception as e:
@@ -127,6 +131,7 @@ def _try_acquire_feed_lock(feed):
     lock rather than breaking the update.
     """
     lock_path = _feed_lock_path(feed)
+    lock_file = None
     try:
         lock_file = open(lock_path, "a")
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -134,6 +139,8 @@ def _try_acquire_feed_lock(feed):
         lock_file.close()
         return None
     except Exception:
+        if lock_file is not None:
+            lock_file.close()
         logger.debug(
             "Could not take per-feed update lock %s; proceeding unlocked",
             lock_path,
@@ -174,8 +181,6 @@ def update_single_feed(feed: Feed):
             # current run's bookkeeping; derive success only from the steps
             # that actually ran this time.
             completed = True
-            # task_manager.update_progress(feed_id, 50)
-            # 执行更新操作
             if feed.translate_title:
                 handle_feeds_translation([feed], target_field="title")
                 completed = (feed.translation_status is True) and completed
@@ -342,10 +347,8 @@ def update_feeds_for_frequency(simple_update_frequency: str):
         feeds_iterator = Feed.objects.filter(update_frequency=frequency_val).iterator()
         feeds_list = list(feeds_iterator)
 
-        log = f"{current_time}: Start update feeds for frequency: {simple_update_frequency}, feeds count: {len(feeds_list)}"
+        log = f"{_current_time()}: Start update feeds for frequency: {simple_update_frequency}, feeds count: {len(feeds_list)}"
         logger.info(log)
-        # output to stdout
-        # print(log)
 
         return update_multiple_feeds(feeds_list)
 
@@ -353,16 +356,7 @@ def update_feeds_for_frequency(simple_update_frequency: str):
         logger.error(f"Invalid frequency: {simple_update_frequency}")
         return False
     except Exception as e:
-        log = f"{current_time}: Command update_feeds_for_frequency {simple_update_frequency}: {str(e)}"
+        log = f"{_current_time()}: Command update_feeds_for_frequency {simple_update_frequency}: {str(e)}"
         logger.exception(log)
         return False
 
-
-# if __name__ == "__main__":
-#     if len(sys.argv) > 1:
-#         target_frequency = sys.argv[1]
-#     else:
-#         print("Error: Please specify a valid update frequency ('5 min', '15 min', '30 min', 'hourly', 'daily', 'weekly')")
-#         sys.exit(1)
-
-#     update_feeds_for_frequency(simple_update_frequency=target_frequency)

@@ -1,35 +1,6 @@
 import os
 import django
 from django.core.management import call_command
-from pathlib import Path
-
-
-# def install_dependencies():
-#     """安装依赖"""
-#     pyproject_file = Path("pyproject.toml")
-
-#     if pyproject_file.exists():
-#         print("📦 安装依赖...")
-
-#         # 首先尝试使用uv sync安装
-#         try:
-#             subprocess.run([
-#                 "uv", "sync", "--no-cache"
-#             ], check=True)
-#             print("✓ 依赖安装完成")
-#             return
-#         except subprocess.CalledProcessError:
-#             print("⚠️  uv sync失败，尝试使用pip install方式")
-
-#         # 如果sync失败，尝试使用pip install方式
-#         try:
-#             subprocess.run([
-#                 "pip", "install", "-e", ".", "--no-cache-dir"
-#             ], check=True)
-#             print("✓ 依赖安装完成")
-#             return
-#         except subprocess.CalledProcessError:
-#             print("⚠️  无法安装依赖")
 
 
 def create_superuser():
@@ -48,8 +19,6 @@ def create_superuser():
 
 def init_server():
     """初始化服务器的主函数"""
-    # 安装依赖
-    # install_dependencies()
     # 设置Django环境
     os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
     django.setup()

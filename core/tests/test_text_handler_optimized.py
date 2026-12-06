@@ -10,7 +10,6 @@ from utils.text_handler import (
     chunk_on_delimiter,
     adaptive_chunking,
     should_skip,
-    unwrap_tags,
     set_translation_display,
 )
 from core.tasks.task_manager import TaskManager
@@ -220,6 +219,22 @@ class TextHandlerChunkingTests(SimpleTestCase):
         self.assertTrue(all(len(c) <= 12 for c in chunks))
         self.assertIn("Hello world", " ".join(chunks))
 
+    @patch("utils.text_handler.get_token_count", _token_per_char.__func__)
+    def test_chunk_on_delimiter_keeps_inner_periods_and_newlines(self):
+        """A period inside a number or domain is not a sentence end, and
+        line breaks survive recombination."""
+        text = "Pi is 3.14 and example.com is up.\nNext line! Done"
+        self.assertEqual(chunk_on_delimiter(text, max_tokens=1000), [text])
+
+    @patch("utils.text_handler.get_token_count", _token_per_char.__func__)
+    def test_chunk_on_delimiter_splits_long_sentence_at_spaces(self):
+        """An oversized sentence is split at spaces, not mid-word."""
+        words = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"]
+        chunks = chunk_on_delimiter(" ".join(words) + ".", max_tokens=14)
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual(" ".join(chunks), " ".join(words) + ".")
+        self.assertTrue(all(len(chunk) <= 14 for chunk in chunks))
+
     def test_chunk_on_delimiter_empty_text(self):
         """Test chunk_on_delimiter with empty text."""
         result = chunk_on_delimiter("", max_tokens=100)
@@ -324,7 +339,7 @@ class TextHandlerChunkingTests(SimpleTestCase):
         """Test adaptive_chunking edge case when text fits in single chunk."""
         text = "Single sentence."
         result = adaptive_chunking(
-            text, target_chunks=10, min_chunk_size=5, max_chunk_size=50
+            text, target_chunks=10, min_chunk_size=20, max_chunk_size=50
         )
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0], text)
@@ -439,79 +454,6 @@ class TextHandlerHTMLTests(SimpleTestCase):
         p_tag = soup.find("p")
         result = should_skip(p_tag)
         self.assertFalse(result)
-
-    def test_unwrap_tags_basic(self):
-        """Test unwrap_tags with basic HTML."""
-        html = "<p><strong>Bold</strong> and <em>italic</em></p>"
-        soup = BeautifulSoup(html, "html.parser")
-        result = unwrap_tags(soup)
-
-        self.assertNotIn("strong", result)
-        self.assertNotIn("em", result)
-        self.assertIn("Bold", result)
-
-    def test_unwrap_tags_preserves_structure(self):
-        """Test unwrap_tags preserves important structure."""
-        soup = BeautifulSoup(
-            "<div><p>paragraph</p><span>span text</span></div>", "html.parser"
-        )
-        unwrap_tags(soup)
-
-        self.assertIsNotNone(soup.find("p"))
-        self.assertIsNone(soup.find("span"))
-
-    def test_unwrap_tags_complex_structure(self):
-        """Test unwrap_tags with complex HTML structure."""
-        soup = BeautifulSoup(
-            "<div><span>text</span><em>emphasis</em></div>", "html.parser"
-        )
-        unwrap_tags(soup)
-
-        self.assertIsNone(soup.find("span"))
-        self.assertIsNone(soup.find("em"))
-        self.assertIn("text", soup.get_text())
-        self.assertIn("emphasis", soup.get_text())
-
-    def test_unwrap_tags_empty_soup(self):
-        """Test unwrap_tags with empty BeautifulSoup object."""
-        soup = BeautifulSoup("", "html.parser")
-        result = unwrap_tags(soup)
-        self.assertEqual(result, "")
-
-    def test_unwrap_tags_no_unwrappable_tags(self):
-        """Test unwrap_tags with no tags to unwrap."""
-        soup = BeautifulSoup("<div><p>Content</p></div>", "html.parser")
-        original_text = soup.get_text()
-        result = unwrap_tags(soup)
-        self.assertEqual(soup.get_text(), original_text)
-
-    def test_unwrap_tags_nested_unwrappable_tags(self):
-        """Test unwrap_tags with nested unwrappable tags."""
-        soup = BeautifulSoup(
-            "<div><span><strong><em>Nested</em></strong></span></div>", "html.parser"
-        )
-        unwrap_tags(soup)
-
-        # All unwrappable tags should be removed
-        self.assertIsNone(soup.find("span"))
-        self.assertIsNone(soup.find("strong"))
-        self.assertIsNone(soup.find("em"))
-        self.assertIn("Nested", soup.get_text())
-
-    def test_unwrap_tags_mixed_content(self):
-        """Test unwrap_tags with mixed content (unwrappable and regular tags)."""
-        soup = BeautifulSoup(
-            "<div><p>Paragraph</p><span>Span</span><h1>Heading</h1></div>",
-            "html.parser",
-        )
-        unwrap_tags(soup)
-
-        # Unwrappable tags should be removed
-        self.assertIsNone(soup.find("span"))
-        # Regular tags should remain
-        self.assertIsNotNone(soup.find("p"))
-        self.assertIsNotNone(soup.find("h1"))
-        self.assertIn("Span", soup.get_text())
 
 
 class TextHandlerTranslationTests(SimpleTestCase):

@@ -1,4 +1,5 @@
 import logging
+import re
 import uuid
 from django.utils import timezone
 from django.db import transaction
@@ -12,9 +13,10 @@ from utils import text_handler
 from core.tasks.fetch_feeds import FALLBACK_USER_AGENT, get_fetch_user_agent
 from core.tasks.utils import (
     PERSISTENCE_ERRORS,
+    InvalidTranslationError,
     PersistError,
+    append_log,
     auto_retry,
-    clear_entry_chunk_caches,
     get_entry_task_state_map,
     is_timeout_error,
     record_entry_stage_failure,
@@ -22,6 +24,7 @@ from core.tasks.utils import (
     record_spent_tokens,
     reset_entry_task_states,
     should_skip_entry_stage,
+    title_rejection_reason,
 )
 
 logger = logging.getLogger(__name__)
@@ -53,17 +56,17 @@ def handle_feeds_translation(feeds: list, target_field: str = "title"):
                 # the entries that did get translated.
                 feed.last_translate = timezone.now()
             if feed.translation_status:
-                feed.log += f"{timezone.now()} Translate Completed <br>"
+                append_log(feed, f"{timezone.now()} Translate Completed <br>")
             else:
-                feed.log += f"{timezone.now()} Translation incomplete; failed entries remain pending <br>"
+                append_log(
+                    feed,
+                    f"{timezone.now()} Translation incomplete; failed entries remain pending <br>",
+                )
         except Exception as e:
             logger.error(f"Error in translate_feed for feed {feed.name}: {str(e)}")
             feed.translation_status = False
             feed.translation_started_at = None
-            feed.log += f"{timezone.now()} {str(e)} <br>"
-        finally:
-            # Explicitly clean up reference
-            del feed
+            append_log(feed, f"{timezone.now()} {str(e)} <br>")
 
     Feed.objects.bulk_update(
         feeds,
@@ -74,8 +77,6 @@ def handle_feeds_translation(feeds: list, target_field: str = "title"):
             "last_translate",
         ],
     )
-    # Clear the list after processing
-    del feeds
 
 
 def _entry_was_deleted(entry_pk, save_error) -> bool:
@@ -101,7 +102,7 @@ def translate_feed(
     saved_entries = 0
     if not feed.translator:
         logger.error("Translate Engine Not Set for feed %s", feed.name)
-        feed.log += f"{timezone.now()} Translate Engine Not Set<br>"
+        append_log(feed, f"{timezone.now()} Translate Engine Not Set<br>")
         feed.translation_status = False
         return 0
     feed.translation_status = True
@@ -111,14 +112,11 @@ def translate_feed(
 
     # 只处理前 feed.max_posts 条 entries; -id ties break equal pubdates
     # the same way cleanup_entries picks its keep-set.
+    candidates = feed.processable_entries.order_by("-pubdate", "-id")
     if entry_ids is not None:
-        entries = feed.entries.filter(pk__in=entry_ids).order_by(
-            "-pubdate", "-id"
-        ).iterator(chunk_size=50)
+        entries = candidates.filter(pk__in=entry_ids).iterator(chunk_size=50)
     else:
-        entries = feed.entries.order_by("-pubdate", "-id")[: feed.max_posts].iterator(
-            chunk_size=50
-        )
+        entries = candidates[: max(0, feed.max_posts)].iterator(chunk_size=50)
 
     for entry in entries:
         entry_tokens = 0
@@ -197,6 +195,23 @@ def translate_feed(
                     and not entry.article_fetched
                 ):
                     article_content = _fetch_article_content(entry.link)
+                    if article_content and not _article_matches_entry(
+                        entry, article_content
+                    ):
+                        # Same path as a failed fetch: keep the feed's own
+                        # body rather than overwrite it with another region
+                        # of the page (issue #198).
+                        logger.warning(
+                            "Fetched article for %s does not match the feed item; "
+                            "keeping the feed content",
+                            entry.link,
+                        )
+                        append_log(
+                            feed,
+                            f"{timezone.now()} Fetched article does not match "
+                            f"the feed item, kept feed content: {entry.link}<br>",
+                        )
+                        article_content = ""
                     if article_content:
                         entry.article_fetched = True
                         if article_content != entry.original_content:
@@ -234,14 +249,17 @@ def translate_feed(
                                 f"Could not persist fetched content for entry {entry.pk}: {save_error}"
                             ) from save_error
                         if "original_content" in fetch_update_fields:
-                            # Body changed: invalidate stale content chunk caches
-                            # and reset summary state so summary will re-run.
-                            clear_entry_chunk_caches([entry.pk], stages=["content"])
+                            # The body changed, so everything derived from the
+                            # old body is stale — including the content stage's
+                            # retry budget: the input that exhausted it is gone,
+                            # so the new body gets a fresh one. This is the same
+                            # reset the fetch pipeline applies when the RSS
+                            # payload itself changes; manual pauses survive.
                             reset_entry_task_states(
-                                [entry.pk], stages=["summary"], clear_chunks=True
+                                [entry.pk],
+                                stages=["content", "summary"],
+                                clear_chunks=True,
                             )
-                    # Clean up article content after use
-                    del article_content
 
                 if entry.original_content and not entry.translated_content:
                     metrics = _translate_entry_content(
@@ -291,6 +309,7 @@ def translate_feed(
                         f"Could not persist translation for entry {entry.pk}: {save_error}"
                     )
                     error.tokens_used = entry_tokens
+                    error.characters_used = entry_characters
                     if entry_billed_cache_keys:
                         error.billed_cache_keys = tuple(
                             dict.fromkeys(entry_billed_cache_keys)
@@ -309,7 +328,10 @@ def translate_feed(
             logger.error(
                 f"Aborting translation for feed {feed.name} at entry {entry.link}: {e}"
             )
-            feed.log += f"{timezone.now()} Persistence failure, translation aborted at entry {entry.pk}: {e}<br>"
+            append_log(
+                feed,
+                f"{timezone.now()} Persistence failure, translation aborted at entry {entry.pk}: {e}<br>",
+            )
             feed.translation_status = False
             break
         except Exception as e:
@@ -346,19 +368,15 @@ def translate_feed(
                 state.next_retry_at if state else None,
                 str(e),
             )
-            feed.log += (
-                f"{timezone.now()} Error processing entry {entry.link}: {str(e)}<br>"
+            append_log(
+                feed,
+                f"{timezone.now()} Error processing entry {entry.link}: {str(e)}<br>",
             )
             feed.translation_status = False
-        finally:
-            # Explicitly clean up entry reference
-            del entry
 
     logger.info(
         f"Translation completed. Tokens: {total_tokens}, Chars: {total_characters}"
     )
-    # Clean up large variables
-    del entries, total_tokens, total_characters
     return saved_entries
 
 
@@ -369,12 +387,7 @@ def _translate_entry_title(
     user_prompt: str = None,
     attempt_id: str | None = None,
 ) -> dict:
-    """Translate entry title with memory optimization."""
-    total_tokens = 0
-    total_characters = 0
-    billed_cache_keys = ()
-
-    # Check if title needs translation
+    """Translate entry title; the result is set on ``entry.translated_title``."""
     if entry.translated_title or not (entry.original_title or "").strip():
         return {"tokens": 0, "characters": 0}
 
@@ -397,12 +410,26 @@ def _translate_entry_title(
         chunk_cache_context=chunk_cache_context,
     )
 
-    if result:
-        translated_title = result.get("text")
-        entry.translated_title = translated_title if translated_title else None
-        total_tokens = result.get("tokens", 0)
-        total_characters = result.get("characters", 0)
-        billed_cache_keys = tuple(result.get("billed_cache_keys") or ())
+    translated_title = result.get("text")
+    total_tokens = result.get("tokens", 0)
+    total_characters = result.get("characters", 0)
+    billed_cache_keys = tuple(result.get("billed_cache_keys") or ())
+    reason = title_rejection_reason(
+        entry.original_title, translated_title, target_language
+    )
+    if reason:
+        # Raised outside auto_retry on purpose: the same title would get
+        # the same kind of answer, so the next try waits for the backoff.
+        error = InvalidTranslationError(
+            f"Rejected title translation ({reason}, "
+            f"{len(translated_title)} chars): {translated_title[:300]}"
+        )
+        error.tokens_used = total_tokens
+        error.characters_used = total_characters
+        if billed_cache_keys:
+            error.billed_cache_keys = billed_cache_keys
+        raise error
+    entry.translated_title = translated_title or None
 
     metrics = {"tokens": total_tokens, "characters": total_characters}
     if billed_cache_keys:
@@ -417,15 +444,10 @@ def _translate_entry_content(
     user_prompt: str = None,
     attempt_id: str | None = None,
 ) -> dict:
-    """Translate entry content with memory optimization."""
-    total_tokens = 0
-    total_characters = 0
-
-    # Check if content needs translation
+    """Translate entry content; the result is set on ``entry.translated_content``."""
     if entry.translated_content:
         return {"tokens": 0, "characters": 0}
 
-    # Parse HTML with explicit cleanup
     soup = BeautifulSoup(entry.original_content, "lxml")
 
     # Add notranslate class to elements that shouldn't be translated
@@ -434,17 +456,18 @@ def _translate_entry_content(
             continue
         if text_handler.should_skip(element):
             parent = element.parent
-            parent.attrs.update(
-                {"class": parent.get("class", []) + ["notranslate"], "translate": "no"}
-            )
+            if parent is not None:
+                existing = parent.get("class")
+                classes = (
+                    existing.split()
+                    if isinstance(existing, str)
+                    else list(existing or [])
+                )
+                if "notranslate" not in classes:
+                    classes.append("notranslate")
+                parent.attrs.update({"class": classes, "translate": "no"})
 
     processed_html = str(soup)
-
-    # Explicitly clean up BeautifulSoup object
-    del soup
-    import gc
-
-    gc.collect()
 
     chunk_cache_context = {
         "entry_id": entry.pk,
@@ -468,20 +491,65 @@ def _translate_entry_content(
 
     translated_content = result.get("text")
     logger.info(f"Translated content: {translated_content[:100]}")
-    entry.translated_content = translated_content if translated_content else None
-    total_tokens = result.get("tokens", 0)
-    total_characters = result.get("characters", 0)
+    entry.translated_content = translated_content or None
     billed_cache_keys = tuple(result.get("billed_cache_keys") or ())
 
-    # Clean up large strings
-    del processed_html
-    if translated_content:
-        del translated_content
-
-    metrics = {"tokens": total_tokens, "characters": total_characters}
+    metrics = {
+        "tokens": result.get("tokens", 0),
+        "characters": result.get("characters", 0),
+    }
     if billed_cache_keys:
         metrics["billed_cache_keys"] = billed_cache_keys
     return metrics
+
+
+_WORD = re.compile(r"[^\W\d_]+")
+_URL = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
+_UNSPACED_SCRIPT = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
+# Below this many terms the feed item says too little to judge a page by.
+ARTICLE_MIN_WITNESS_TERMS = 8
+ARTICLE_MIN_WITNESS_OVERLAP = 0.3
+ARTICLE_MIN_TITLE_TERMS = 4
+ARTICLE_MIN_TITLE_OVERLAP = 0.75
+
+
+def _terms(html: str) -> set:
+    text = BeautifulSoup(html or "", "lxml").get_text(" ").lower()
+    # An address is not vocabulary: the page it points to never spells out
+    # its own host and path.
+    text = _URL.sub(" ", text)
+    terms = set()
+    for word in _WORD.findall(text):
+        if _UNSPACED_SCRIPT.search(word):
+            terms.update(word[i : i + 2] for i in range(len(word) - 1))
+        elif len(word) >= 4:
+            terms.add(word)
+    return terms
+
+
+def _article_matches_entry(entry: Entry, article_html: str) -> bool:
+    """False when the extracted page text shares almost no vocabulary with
+    the feed item it is supposed to be the full text of.
+
+    The feed's own title and body are the only independent description of
+    the article we have; an extractor that picked a sidebar or a site blurb
+    returns text that ignores them. A heuristic: it can be wrong both ways.
+    """
+    article = _terms(article_html)
+    title = _terms(f"<p>{entry.original_title or ''}</p>")
+    # An aggregator's body is its own boilerplate ("Comments", "Points"),
+    # which no linked page repeats: a title the page carries is enough.
+    if (
+        len(title) >= ARTICLE_MIN_TITLE_TERMS
+        and len(title & article) / len(title) >= ARTICLE_MIN_TITLE_OVERLAP
+    ):
+        return True
+    witness = title | _terms(
+        f"{entry.original_content or ''} {entry.original_summary or ''}"
+    )
+    if len(witness) < ARTICLE_MIN_WITNESS_TERMS:
+        return True
+    return len(witness & article) / len(witness) >= ARTICLE_MIN_WITNESS_OVERLAP
 
 
 def _download_article(link: str, user_agent: str):
@@ -495,9 +563,7 @@ def _download_article(link: str, user_agent: str):
 
 
 def _fetch_article_content(link: str) -> str:
-    """Fetch full article content with explicit cleanup."""
-    content = ""
-    article = None
+    """Fetch the full article as HTML; "" when it cannot be fetched."""
     try:
         user_agent = get_fetch_user_agent()
         try:
@@ -511,11 +577,7 @@ def _fetch_article_content(link: str) -> str:
                 "Article download failed for %s, retrying with fallback UA", link
             )
             article = _download_article(link, FALLBACK_USER_AGENT)
-        content = mistune.html(article.text)
+        return mistune.html(article.text)
     except Exception as e:
         logger.error(f"Article fetch failed: {link}: {str(e)}")
-    finally:
-        # Explicitly clean up newspaper objects
-        if article is not None:
-            del article
-        return content
+        return ""

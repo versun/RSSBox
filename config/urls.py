@@ -15,7 +15,6 @@ Including another URLconf
     2. Add a URL to urlpatterns:  path('blog/', include('blog.urls'))
 """
 
-import os
 from django.urls import path, include
 from django.conf import settings
 from django.conf.urls.static import static
@@ -25,7 +24,7 @@ from core.admin import core_admin_site
 favicon_view = RedirectView.as_view(url="/static/favicon.ico", permanent=True)
 
 if settings.DEMO:
-    # from django.contrib import admin
+
     class AccessUser:
         has_module_perms = has_perm = __getattr__ = lambda s, *a, **kw: True
 
@@ -33,7 +32,6 @@ if settings.DEMO:
 
 urlpatterns = [
     path("favicon.ico", favicon_view),
-    # path("log/", log, name="log"),
     path("rss/", include("core.urls")),
     path("", core_admin_site.urls),
 ]

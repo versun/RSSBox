@@ -26,6 +26,10 @@ class Entry(models.Model):
     # and wipes paid translations on every run (issue #181). NULL on
     # rows written before the field existed.
     source_hash = models.CharField(max_length=64, null=True, blank=True)
+    # Marks a row whose ``original_content`` was put back by hand and may no
+    # longer be the payload the stored fingerprint described: the next fetch
+    # compares the body itself instead of trusting a hash.
+    SOURCE_HASH_UNKNOWN = ""
     # Explicit data-lineage flag indicating whether ``fetch_article`` has
     # already succeeded for the current RSS payload. Kept decoupled from
     # EntryTaskState retry counters so a failed web fetch can still be retried
@@ -33,7 +37,7 @@ class Entry(models.Model):
     article_fetched = models.BooleanField(default=False)
 
     def __str__(self):
-        return self.original_title
+        return self.original_title or f"Entry #{self.pk}"
 
     class Meta:
         verbose_name = _("Entry")

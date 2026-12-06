@@ -1,3 +1,5 @@
+from datetime import datetime
+
 from django.core.management.base import BaseCommand
 from core.tasks.task_manager import task_manager
 
@@ -89,18 +91,8 @@ class Command(BaseCommand):
             finish_time = task_info.get("finish_time")
             progress = task_info.get("progress", 0)
 
-            # Format time
-            if start_time:
-                from datetime import datetime
-
-                start_str = datetime.fromtimestamp(start_time).strftime("%H:%M:%S")
-            else:
-                start_str = "N/A"
-
-            if finish_time:
-                finish_str = datetime.fromtimestamp(finish_time).strftime("%H:%M:%S")
-            else:
-                finish_str = "N/A"
+            start_str = self._format_time(start_time)
+            finish_str = self._format_time(finish_time)
 
             # Status color
             if status == "completed":
@@ -118,9 +110,11 @@ class Command(BaseCommand):
             )
 
             # Show result or error if available
-            if status == "completed" and task_info.get("result"):
-                result = task_info["result"]
-                if isinstance(result, dict) and result.get("success"):
+            result = task_info.get("result")
+            # Tasks return arbitrary values (update_single_feed returns a
+            # bool); only a dict carries a success flag and a message.
+            if status == "completed" and isinstance(result, dict):
+                if result.get("success"):
                     self.stdout.write(f"  ✓ {result.get('message', 'Success')}")
                 else:
                     self.stdout.write(f"  ✗ {result.get('error', 'Unknown error')}")
@@ -129,3 +123,9 @@ class Command(BaseCommand):
 
         self.stdout.write("")
         self.stdout.write("Use --help for more options")
+
+    @staticmethod
+    def _format_time(timestamp) -> str:
+        if not timestamp:
+            return "N/A"
+        return datetime.fromtimestamp(timestamp).strftime("%H:%M:%S")

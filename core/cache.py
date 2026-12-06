@@ -369,18 +369,17 @@ def generate_atom_feed(feed: Feed, feed_type="t"):
 
         # 添加所有条目
         entries = feed.filtered_entries if feed_type == "t" else feed.entries.all()
-        if entries is None:
-            return []
-
         entries = entries.select_related("feed")
-        for entry in reversed(entries.order_by("-pubdate", "-id")[: feed.max_posts]):
+        for entry in reversed(
+            entries.order_by("-pubdate", "-id")[: max(0, feed.max_posts)]
+        ):
             _add_atom_entry(fg, entry, feed_type, feed.translation_display)
 
         # 生成最终XML
         return _finalize_atom_feed(fg)
 
     except Exception as e:
-        logging.exception(f"generate_atom_feed error {feed.feed_url}: {str(e)}")
+        logger.exception(f"generate_atom_feed error {feed.feed_url}: {str(e)}")
         return None
 
 
@@ -452,8 +451,9 @@ def merge_feeds_into_one_atom(tag: str, feeds: list[Feed], feed_type="t"):
         # 第一个条目是最新的（因为已按时间降序排序）
         fg.updated(filtered_entries[0][0])
 
-    # 添加所有条目（最多100条）
-    for _, entry in filtered_entries[:100]:
+    # 添加所有条目（最多100条）。feedgen 把新条目插到最前面，
+    # 所以按从旧到新的顺序添加，输出才是最新的在最前。
+    for _, entry in reversed(filtered_entries[:100]):
         _add_atom_entry(fg, entry, feed_type)
 
     # 生成最终XML

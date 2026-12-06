@@ -27,5 +27,5 @@
 10 2 * * 0 root cd /app && /opt/venv/bin/python manage.py digest_generator --publish-days sunday >> /var/log/cron.log 2>&1
 
 # 每周运行一次 清理entreis 任务
-0 3 * * 1 root cd /app && /opt/venv/bin/python manage.py clean_entries >> /var/log/cron.log 2>&1
+0 3 * * 1 root cd /app && /opt/venv/bin/python manage.py cleanup_entries >> /var/log/cron.log 2>&1
 
