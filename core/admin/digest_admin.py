@@ -1,13 +1,19 @@
+import logging
 from django.contrib import admin
-from django.utils.html import format_html, mark_safe
+from django.db import transaction
+from django.db.models import Q
+from django.utils.html import format_html
 from django.utils.translation import gettext_lazy as _
-from django.urls import reverse
 from django import forms
 from django.contrib import messages
 from core.models.digest import Digest
 from core.models.agent import OpenAIAgent
 from core.admin.admin_site import core_admin_site
-from utils.modelAdmin_utils import status_icon
+from core.tasks.generate_digests import DigestGenerator
+from core.tasks.task_manager import task_manager
+from utils.modelAdmin_utils import render_change_links, render_log, status_icon
+
+logger = logging.getLogger(__name__)
 
 
 class PublishDaysWidget(forms.MultipleChoiceField):
@@ -40,11 +46,9 @@ class PublishDaysWidget(forms.MultipleChoiceField):
         return value
 
     def clean(self, value):
-        """Convert list of selected values back to JSON list."""
-        if not value:
-            return []
-        # Return as sorted list
-        return sorted(value)
+        """Validated days, in weekday order."""
+        selected = set(super().clean(value))
+        return [day for day, _label in self.choices if day in selected]
 
     def has_changed(self, initial, data):
         """Override has_changed to handle list comparison properly."""
@@ -80,9 +84,12 @@ class DigestAdminForm(forms.ModelForm):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        # Limit summarizer choices to only valid OpenAI agents
+        # Only valid agents, plus the current one: it is not valid while it
+        # is being re-validated, and must not be unset by saving the digest.
         if "summarizer" in self.fields:
-            self.fields["summarizer"].queryset = OpenAIAgent.objects.filter(valid=True)
+            self.fields["summarizer"].queryset = OpenAIAgent.objects.filter(
+                Q(valid=True) | Q(pk=self.instance.summarizer_id)
+            )
             self.fields["summarizer"].empty_label = _("Select a valid OpenAI agent...")
 
     class Meta:
@@ -125,10 +132,6 @@ class DigestAdmin(admin.ModelAdmin):
         "slug",
         "description",
         "tags__name",
-    ]
-
-    filter_horizontal = [
-        "tags",
     ]
 
     fieldsets = (
@@ -203,17 +206,7 @@ class DigestAdmin(admin.ModelAdmin):
 
     @admin.display(description=_("Log"))
     def show_log(self, obj):
-        return format_html(
-            """
-            <details>
-                <summary>show</summary>
-                <div style="max-height: 200px; overflow: auto;">
-                    {0}
-                </div>
-            </details>
-            """,
-            mark_safe(obj.log),
-        )
+        return render_log(obj.log)
 
     @admin.display(description=_("URL"))
     def show_url(self, obj):
@@ -223,35 +216,9 @@ class DigestAdmin(admin.ModelAdmin):
             obj.slug,
         )
 
-    @admin.display(description=_("Tags"))
-    def tag_list(self, obj):
-        """Display associated tags as a comma-separated list."""
-        tags = obj.tags.all()[:3]  # Show first 3 tags
-        tag_names = [tag.name for tag in tags]
-        if obj.tags.count() > 3:
-            tag_names.append(f"... (+{obj.tags.count() - 3} more)")
-        return ", ".join(tag_names) if tag_names else "-"
-
     @admin.display(description=_("tags"))
     def show_tags(self, obj):
-        if not obj.tags.exists():  # obj.tags 返回一个QuerySet对象，bool(obj.tags) 总是True，因为QuerySet对象总是被认为是True
-            return "-"
-        tags_html = "<br>".join(
-            f"<a href='{reverse('admin:core_tag_change', args=[t.id])}'>#{t.name}</a>"
-            for t in obj.tags.all()
-        )
-        return format_html("{}", mark_safe(tags_html))
-
-    @admin.display(description=_("AI Agent"))
-    def summarizer_name(self, obj):
-        """Display summarizer agent name with link."""
-        if obj.summarizer:
-            url = reverse(
-                f"admin:core_{obj.summarizer._meta.model_name}_change",
-                args=[obj.summarizer.pk],
-            )
-            return format_html('<a href="{}">{}</a>', url, obj.summarizer.name)
-        return _("No agent assigned")
+        return render_change_links(obj.tags.all(), "admin:core_tag_change", "#")
 
     @admin.display(description=_("Publish Days"))
     def publish_days_display(self, obj):
@@ -260,27 +227,13 @@ class DigestAdmin(admin.ModelAdmin):
         if not days:
             return _("No days selected")
 
-        # Abbreviate day names
-        day_abbrevs = {
-            "Monday": "Mon",
-            "Tuesday": "Tue",
-            "Wednesday": "Wed",
-            "Thursday": "Thu",
-            "Friday": "Fri",
-            "Saturday": "Sat",
-            "Sunday": "Sun",
-        }
+        return ", ".join(day[:3] for day in days)
 
-        abbrev_days = [day_abbrevs.get(day, day) for day in days]
-        return ", ".join(abbrev_days)
-
-    @admin.display(description=_("Generate selected Digests"))
+    @admin.action(
+        description=_("Generate selected Digests"), permissions=["change"]
+    )
     def generate_digest_action(self, request, queryset):
         """Generate digests for selected items."""
-        from core.tasks.generate_digests import DigestGenerator
-        from core.tasks.task_manager import task_manager
-        import time
-
         # Only process active digests
         active_digests = queryset.filter(is_active=True)
 
@@ -297,19 +250,14 @@ class DigestAdmin(admin.ModelAdmin):
 
         for digest in active_digests:
             try:
-                # Generate unique task name
-                task_name = f"digest_generation_{digest.id}_{int(time.time())}"
-                digest_generator = DigestGenerator(digest)
-                # Submit task to background execution
                 digest.status = None
-                digest.save()
-                future = task_manager.submit_task(
-                    task_name, digest_generator.generate, force=True
-                )
-
+                digest.save(update_fields=["status"])
+                self._submit_generation(digest, force=True)
                 success_count += 1
 
             except Exception as e:
+                Digest.objects.filter(pk=digest.pk).update(status=False)
+                digest.status = False
                 error_count += 1
                 self.message_user(
                     request,
@@ -334,14 +282,12 @@ class DigestAdmin(admin.ModelAdmin):
             )
 
     def get_queryset(self, request):
-        """Optimize queryset with prefetch_related for better performance."""
+        """Optimize queryset with select_related/prefetch_related for better performance."""
         return (
             super()
             .get_queryset(request)
-            .prefetch_related(
-                "tags",
-                "summarizer",
-            )
+            .select_related("summarizer")
+            .prefetch_related("tags")
         )
 
     def save_related(self, request, form, formsets, change):
@@ -357,20 +303,38 @@ class DigestAdmin(admin.ModelAdmin):
 
             bump_cache_versions_on_commit([("digest", form.instance.pk)])
 
-    def save_model(self, request, obj, form, change):
-        """Custom save logic if needed."""
-        super().save_model(request, obj, form, change)
+    def response_add(self, request, obj, post_url_continue=None):
+        # The first generation is started here rather than in save_model: the
+        # tags M2M is only written by save_related, and an AI call must not
+        # run inside the request's open transaction.
+        if obj.is_active:
+            digest_id = obj.pk
 
-        if not change:  # New object
-            # Generate digest immediately
-            from core.tasks.generate_digests import DigestGenerator
+            def submit_initial_generation():
+                try:
+                    self._submit_generation(obj)
+                except Exception as e:
+                    logger.error(
+                        "Failed to submit initial generation for digest %s: %s",
+                        digest_id,
+                        e,
+                    )
+                    Digest.objects.filter(pk=digest_id).update(status=False)
 
-            digest_generator = DigestGenerator(obj)
-            digest_generator.generate()
+            transaction.on_commit(submit_initial_generation)
             self.message_user(
                 request,
-                _("Digest '{}' created successfully. Generated immediately.").format(
+                _("Digest '{}' created successfully. Generation started.").format(
                     obj.name
                 ),
-                level="success",
+                level=messages.SUCCESS,
             )
+        return super().response_add(request, obj, post_url_continue)
+
+    @staticmethod
+    def _submit_generation(digest, force=False):
+        return task_manager.submit_task(
+            f"digest_generation_{digest.id}",
+            DigestGenerator(digest).generate,
+            force=force,
+        )

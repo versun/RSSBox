@@ -5,7 +5,6 @@ from unittest.mock import patch, MagicMock
 
 from core.admin.admin_site import (
     CoreAdminSite,
-    AgentPaginator,
     agent_list,
     agent_add,
     core_admin_site,
@@ -58,55 +57,6 @@ class CoreAdminSiteTestCase(TestCase):
         self.assertEqual(agent_model["admin_url"], "/agent/list")
 
 
-class AgentPaginatorTestCase(TestCase):
-    """Test cases for AgentPaginator"""
-
-    def setUp(self):
-        self.paginator = AgentPaginator()
-
-    def test_init_agent_count(self):
-        """Test AgentPaginator initialization with different DEBUG settings."""
-        with override_settings(DEBUG=True):
-            paginator = AgentPaginator()
-            self.assertEqual(paginator.agent_count, 3)
-
-        with override_settings(DEBUG=False):
-            paginator = AgentPaginator()
-            self.assertEqual(paginator.agent_count, 2)
-
-    def test_count_property(self):
-        """Test count property returns valid integer."""
-        count = self.paginator.count
-        self.assertIsInstance(count, int)
-        self.assertGreaterEqual(count, 2)
-
-    @patch("core.admin.admin_site.AgentPaginator.enqueued_items")
-    @patch("core.admin.admin_site.AgentPaginator._get_page")
-    def test_page_method_calculations(self, mock_get_page, mock_enqueued_items):
-        """Test page method offset calculations."""
-        mock_enqueued_items.return_value = []
-        mock_page = MagicMock()
-        mock_get_page.return_value = mock_page
-
-        self.paginator.page(2)
-
-        # Verify offset calculation: (page-1) * per_page
-        mock_enqueued_items.assert_called_once_with(100, 100)
-
-    def test_enqueued_items_structure(self):
-        """Test enqueued_items returns properly structured data."""
-        OpenAIAgent.objects.create(name=f"Test OpenAI {uuid.uuid4()}", api_key="test-key")
-        DeepLAgent.objects.create(name="Test DeepL", api_key="test-key")
-
-        items = self.paginator.enqueued_items(10, 0)
-
-        self.assertIsInstance(items, list)
-        if items:  # Only check structure if items exist
-            required_fields = ["id", "table_name", "name", "valid", "provider"]
-            for field in required_fields:
-                self.assertIn(field, items[0])
-
-
 class AgentViewsTestCase(TestCase):
     """Test cases for agent views"""
 
@@ -126,6 +76,27 @@ class AgentViewsTestCase(TestCase):
 
         self.assertEqual(response.status_code, 200)
         mock_each_context.assert_called_once_with(request)
+
+    def test_agent_list_shows_agents_of_every_type(self):
+        openai_agent = OpenAIAgent.objects.create(
+            name=f"Test OpenAI {uuid.uuid4()}", api_key="test-key"
+        )
+        deepl_agent = DeepLAgent.objects.create(name="Test DeepL", api_key="test-key")
+        self.client.force_login(self.user)
+
+        response = self.client.get("/agent/list?p=not-a-number")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(
+            response, f"/core/openaiagent/{openai_agent.id}/change/"
+        )
+        self.assertContains(response, f"/core/deeplagent/{deepl_agent.id}/change/")
+
+    def test_agent_views_require_login(self):
+        for url in ("/agent/list", "/agent/add"):
+            response = self.client.get(url)
+            self.assertEqual(response.status_code, 302, url)
+            self.assertIn("/login/", response.url)
 
     @patch("core.admin.admin_site.core_admin_site.each_context")
     def test_agent_add_get_request(self, mock_each_context):
@@ -149,9 +120,10 @@ class AgentViewsTestCase(TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertEqual(response.url, "/core/openaiagent/add")
 
-        # Invalid/missing agent name
-        request = self.factory.post("/agent/add", {})
-        request.user = self.user
-        response = agent_add(request)
-        self.assertEqual(response.status_code, 302)
-        self.assertEqual(response.url, "/core///add")
+        # Invalid/missing/path-traversal agent names redirect to root
+        for payload in ({}, {"agent_name": "unknown"}, {"agent_name": "../feed"}):
+            request = self.factory.post("/agent/add", payload)
+            request.user = self.user
+            response = agent_add(request)
+            self.assertEqual(response.status_code, 302)
+            self.assertEqual(response.url, "/")

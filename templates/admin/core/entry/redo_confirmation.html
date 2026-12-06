@@ -1,0 +1,44 @@
+{% extends "admin/base_site.html" %}
+{% load i18n l10n admin_urls %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+    <a href="{% url 'admin:index' %}">{% translate "Home" %}</a>
+    &rsaquo; <a href="{% url opts|admin_urlname:'changelist' %}">{{ opts.verbose_name_plural|capfirst }}</a>
+    &rsaquo; {% translate "Clear translations and redo selected entries" %}
+</div>
+{% endblock %}
+
+{% block content %}
+<form method="post">
+    {% csrf_token %}
+    {% if groups %}
+    <p>{% translate "The results below will be deleted and generated again. This cannot be undone." %}</p>
+    <ul>
+        {% for group in groups %}
+        <li>
+            {{ group.feed }}:
+            {% blocktranslate count counter=group.count %}{{ counter }} entry{% plural %}{{ counter }} entries{% endblocktranslate %}
+            ({{ group.stages|join:", " }})
+        </li>
+        {% endfor %}
+    </ul>
+    {% else %}
+    <p>{% translate "None of the selected entries can be redone." %}</p>
+    {% endif %}
+    {% if skipped %}
+    <p>
+        {% blocktranslate count counter=skipped %}{{ counter }} selected entry is left untouched: no enabled stage of its feed would process it again.{% plural %}{{ counter }} selected entries are left untouched: no enabled stage of their feed would process them again.{% endblocktranslate %}
+    </p>
+    {% endif %}
+    {% for pk in selected_ids %}
+    <input type="hidden" name="{{ action_checkbox_name }}" value="{{ pk|unlocalize }}">
+    {% endfor %}
+    <input type="hidden" name="action" value="redo_entries">
+    <input type="hidden" name="post" value="yes">
+    {% if groups %}
+    <input type="submit" value="{% translate 'Yes, I’m sure' %}">
+    {% endif %}
+    <a href="{% url opts|admin_urlname:'changelist' %}" class="button cancel-link">{% translate "No, take me back" %}</a>
+</form>
+{% endblock %}

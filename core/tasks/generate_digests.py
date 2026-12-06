@@ -1,5 +1,5 @@
 import logging
-from django.db import transaction
+from django.db import close_old_connections, transaction
 from django.utils import timezone
 
 from core.models.digest import Digest
@@ -8,9 +8,16 @@ from utils.text_handler import get_token_count
 from config import settings
 from core.cache import cache_digest
 from core.models.filter import bump_cache_version
-from core.tasks.utils import PERSISTENCE_ERRORS, add_tokens, record_spent_tokens
+from core.tasks.utils import (
+    PERSISTENCE_ERRORS,
+    add_tokens,
+    append_log,
+    record_entry_stage_success,
+    record_spent_tokens,
+)
 
 logger = logging.getLogger(__name__)
+_DIGEST_LOG_MAX_BYTES = 4096
 
 
 def digest_entry_link(slug: str, entry_id: int) -> str:
@@ -47,26 +54,17 @@ class DigestGenerator:
         else:
             articles = self.digest.get_articles_for_digest()
 
-        processed_articles = []
-        for entry in articles:
-            summary = entry.ai_summary or ""
-
-            # Use temporary translation if available, otherwise fallback to Entry translation
-            title = entry.original_title or entry.translated_title or "No title"
-
-            processed_articles.append(
-                {
-                    "title": title,
-                    "link": entry.link,
-                    "summary": summary,
-                    "published": entry.pubdate,
-                    "author": entry.author or "Unknown",
-                }
-            )
-
-        self.articles = processed_articles
-
-        return processed_articles
+        self.articles = [
+            {
+                "title": entry.original_title or entry.translated_title or "No title",
+                "link": entry.link,
+                "summary": entry.ai_summary or "",
+                "published": entry.pubdate,
+                "author": entry.author or "Unknown",
+            }
+            for entry in articles
+        ]
+        return self.articles
 
     def build_prompt(self):
         """
@@ -121,11 +119,12 @@ Summary: {article["summary"]}
             dict: Generation result with success status and content
         """
         logger.info(f"Generating digest '{self.digest.name}'")
+        close_old_connections()
+        # Pin the window upper bound once and snapshot the candidate
+        # entries so summary preparation and digest rendering operate on
+        # the exact same set (no mid-run window drift or empty summaries).
+        now = timezone.now()
         try:
-            # Pin the window upper bound once and snapshot the candidate
-            # entries so summary preparation and digest rendering operate on
-            # the exact same set (no mid-run window drift or empty summaries).
-            now = timezone.now()
             snapshot_entries = list(
                 self.digest.get_articles_for_digest(end_date=now, force=force)
             )
@@ -141,7 +140,11 @@ Summary: {article["summary"]}
 
             if not self.articles:
                 local_now = timezone.localtime(now)
-                self.digest.log += f"{local_now.strftime('%Y-%m-%d %H:%M:%S')} No articles were found within the specified range.\n"
+                append_log(
+                    self.digest,
+                    f"{local_now.strftime('%Y-%m-%d %H:%M:%S')} No articles were found within the specified range.\n",
+                    max_bytes=_DIGEST_LOG_MAX_BYTES,
+                )
                 self.digest.status = False
                 return {"success": False, "error": "No articles were found within the specified range."}
 
@@ -154,7 +157,7 @@ Summary: {article["summary"]}
             digests_list = []
             final_digest = ""
             for articles_text in articles_list:
-                logger.info(f"Digesting article")
+                logger.info("Digesting article")
                 result = self.digest.summarizer.digester(
                     text=articles_text,  # 合并后的多篇文章内容
                     system_prompt=system_prompt,  # 处理指令
@@ -163,13 +166,10 @@ Summary: {article["summary"]}
                 )
 
                 if result.get("text"):
-                    logger.info(f"Digested article")
-                    # 补充URL：将占位符替换回真实URL
-                    final_content = result["text"]
-                    # final_digest += "\n" + final_content
-                    digests_list.append(final_content)
+                    logger.info("Digested article")
+                    digests_list.append(result["text"])
                 else:
-                    logger.warning(f"Failed to digest article")
+                    logger.warning("Failed to digest article")
                 self.digest.total_tokens += result.get("tokens", 0)
 
             if not digests_list:
@@ -188,10 +188,10 @@ Summary: {article["summary"]}
                 )
                 self.digest.total_tokens += result.get("tokens", 0)
                 if result.get("text"):
-                    logger.info(f"Merged digest")
+                    logger.info("Merged digest")
                     final_digest = result["text"]
                 else:
-                    logger.warning(f"Failed to merge digest")
+                    logger.warning("Failed to merge digest")
             else:
                 final_digest = digests_list[0]
 
@@ -250,7 +250,11 @@ Summary: {article["summary"]}
                     cache_error,
                 )
             local_now = timezone.localtime(now)
-            self.digest.log += f"{local_now.strftime('%Y-%m-%d %H:%M:%S')} Digest generation successful for {self.digest.name}\n"
+            append_log(
+                self.digest,
+                f"{local_now.strftime('%Y-%m-%d %H:%M:%S')} Digest generation successful for {self.digest.name}\n",
+                max_bytes=_DIGEST_LOG_MAX_BYTES,
+            )
             return {
                 "success": True,
                 "entry_id": entry.id,
@@ -260,13 +264,30 @@ Summary: {article["summary"]}
             # A failed digester call may still have paid for chunks/attempts.
             self.digest.total_tokens += getattr(e, "tokens_used", 0)
             local_now = timezone.localtime(now)
-            self.digest.log += f"{local_now.strftime('%Y-%m-%d %H:%M:%S')} Digest generation failed for {self.digest.name}: {e}\n"
+            append_log(
+                self.digest,
+                f"{local_now.strftime('%Y-%m-%d %H:%M:%S')} Digest generation failed for {self.digest.name}: {e}\n",
+                max_bytes=_DIGEST_LOG_MAX_BYTES,
+            )
             # Mark status as failed
             self.digest.status = False
             return {"success": False, "error": str(e)}
         finally:
             self._snapshot_entries = None
-            self.digest.save()
+            # Generation takes minutes: write back only what it produced so a
+            # concurrent admin edit (prompt, tags, ...) is not overwritten.
+            try:
+                self.digest.save(
+                    update_fields=[
+                        "status",
+                        "last_generated",
+                        "log",
+                        "total_tokens",
+                        "updated_at",
+                    ]
+                )
+            finally:
+                close_old_connections()
 
     def _chunk_articles_by_token_limit(
         self, articles_list: list[str], max_tokens
@@ -329,7 +350,6 @@ def _ensure_entries_have_summaries(digest: Digest, articles=None):
         list[int]: IDs of entries whose summary failed (left as ai_summary=None).
     """
     from core.tasks.summarize_feeds import _summarize_entry
-    import gc
 
     # Get articles for digest within the specified days_range
     if articles is None:
@@ -419,8 +439,6 @@ def _ensure_entries_have_summaries(digest: Digest, articles=None):
                         dict.fromkeys(billed_cache_keys)
                     )
                 raise
-            from core.tasks.utils import record_entry_stage_success
-
             record_entry_stage_success(entry, "summary")
 
             logger.info(
@@ -433,8 +451,10 @@ def _ensure_entries_have_summaries(digest: Digest, articles=None):
             logger.error(
                 f"Aborting digest summaries at entry '{entry.original_title}': {e}"
             )
-            digest.log += (
-                f"Persistence failure, aborted at entry '{entry.original_title}': {e}\n"
+            append_log(
+                digest,
+                f"Persistence failure, aborted at entry '{entry.original_title}': {e}\n",
+                max_bytes=_DIGEST_LOG_MAX_BYTES,
             )
             failed_entry_ids.append(entry.pk)
             break
@@ -443,11 +463,12 @@ def _ensure_entries_have_summaries(digest: Digest, articles=None):
             logger.error(
                 f"Error generating summary for entry '{entry.original_title}': {e}"
             )
-            digest.log += (
-                f"Error generating summary for entry '{entry.original_title}': {e}\n"
+            append_log(
+                digest,
+                f"Error generating summary for entry '{entry.original_title}': {e}\n",
+                max_bytes=_DIGEST_LOG_MAX_BYTES,
             )
             # Leave ai_summary empty so the entry is retried next time.
             failed_entry_ids.append(entry.pk)
 
-    gc.collect()
     return failed_entry_ids

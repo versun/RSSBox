@@ -1,20 +1,25 @@
 import logging
 import time
-from datetime import datetime
+from email.utils import format_datetime
 from django.utils import timezone
 
-from ast import literal_eval
 from django.contrib import admin, messages
 from django.shortcuts import render, redirect
-from django.http import HttpResponse, HttpResponseRedirect
-from django.db import transaction
-from django.urls import reverse
+from django.http import HttpResponse
+from django.db import IntegrityError, transaction
 from django.utils.translation import gettext_lazy as _
 from django.conf import settings
 from lxml import etree
 from utils.modelAdmin_utils import get_all_agent_choices
 from core.admin import core_admin_site
-from core.models import EntryTaskState, Filter, Tag, OpenAIAgent, TranslationChunkCache
+from core.models import (
+    EntryTaskState,
+    Feed,
+    Filter,
+    OpenAIAgent,
+    Tag,
+    TranslationChunkCache,
+)
 from core.tasks.task_manager import task_manager
 from core.tasks.utils import reset_entry_task_states_queryset
 from .management.commands.feed_updater import update_multiple_feeds
@@ -24,7 +29,13 @@ from core.models.filter import bump_cache_version
 logger = logging.getLogger(__name__)
 
 
-@admin.display(description=_("Clean translated content"))
+def _bump_feed_and_tag_caches(feed) -> None:
+    bump_cache_version("rss", feed.pk)
+    for tag_pk in feed.tags.values_list("pk", flat=True):
+        bump_cache_version("tag", tag_pk)
+
+
+@admin.action(description=_("Clean translated content"), permissions=["change"])
 def clean_translated_content(modeladmin, request, queryset):
     for feed in queryset:
         # 更新该feed下所有entry的翻译相关字段为None或空字符串
@@ -40,9 +51,7 @@ def clean_translated_content(modeladmin, request, queryset):
         # Cleared translations change the rendered feed immediately; bump
         # so readers don't wait out the cache TTL for the original-only
         # output (and the tag merges that contain these entries).
-        bump_cache_version("rss", feed.pk)
-        for tag_pk in feed.tags.values_list("pk", flat=True):
-            bump_cache_version("tag", tag_pk)
+        _bump_feed_and_tag_caches(feed)
     modeladmin.message_user(
         request,
         _("Successfully cleaned translated content for selected feeds."),
@@ -50,10 +59,9 @@ def clean_translated_content(modeladmin, request, queryset):
     )
 
 
-@admin.display(description=_("Clean ai summary"))
+@admin.action(description=_("Clean ai summary"), permissions=["change"])
 def clean_ai_summary(modeladmin, request, queryset):
     for feed in queryset:
-        # 更新该feed下所有entry的翻译相关字段为None或空字符串
         feed.entries.all().update(ai_summary=None)
         EntryTaskState.objects.filter(
             entry__feed=feed,
@@ -63,9 +71,7 @@ def clean_ai_summary(modeladmin, request, queryset):
             entry__feed=feed,
             stage=EntryTaskState.STAGE_SUMMARY,
         ).delete()
-        bump_cache_version("rss", feed.pk)
-        for tag_pk in feed.tags.values_list("pk", flat=True):
-            bump_cache_version("tag", tag_pk)
+        _bump_feed_and_tag_caches(feed)
     modeladmin.message_user(
         request,
         _("Successfully cleaned ai summary for selected feeds."),
@@ -73,7 +79,7 @@ def clean_ai_summary(modeladmin, request, queryset):
     )
 
 
-@admin.display(description=_("Clean filter results"))
+@admin.action(description=_("Clean filter results"), permissions=["change"])
 def clean_filter_results(modeladmin, request, queryset):
     for filter in queryset:
         filter.clear_ai_filter_cache_results()
@@ -105,9 +111,7 @@ def _generate_opml_feed(title_prefix, queryset, get_feed_url_func, filename_pref
         # 创建头部 <head>
         head = etree.SubElement(root, "head")
         etree.SubElement(head, "title").text = f"{title_prefix} | RSSBox"
-        etree.SubElement(head, "dateCreated").text = datetime.now().strftime(
-            "%a, %d %b %Y %H:%M:%S %z"
-        )
+        etree.SubElement(head, "dateCreated").text = format_datetime(timezone.now())
         etree.SubElement(head, "ownerName").text = "RSSBox"
 
         # 创建主体 <body>
@@ -169,7 +173,7 @@ def _generate_opml_feed(title_prefix, queryset, get_feed_url_func, filename_pref
         return HttpResponse("An error occurred during OPML export", status=500)
 
 
-@admin.display(description=_("Export selected original feeds as OPML"))
+@admin.action(description=_("Export selected original feeds as OPML"))
 def export_original_feed_as_opml(modeladmin, request, queryset):
     """导出原始订阅源为OPML文件"""
     return _generate_opml_feed(
@@ -180,18 +184,18 @@ def export_original_feed_as_opml(modeladmin, request, queryset):
     )
 
 
-@admin.display(description=_("Export selected translated feeds as OPML"))
+@admin.action(description=_("Export selected translated feeds as OPML"))
 def export_translated_feed_as_opml(modeladmin, request, queryset):
     """导出翻译后的订阅源为OPML文件"""
     return _generate_opml_feed(
         title_prefix="Translated Feeds",
         queryset=queryset,
-        get_feed_url_func=lambda feed: f"{settings.SITE_URL}/rss/{feed.slug}",
+        get_feed_url_func=lambda feed: f"{settings.SITE_URL.rstrip('/')}/rss/{feed.slug}",
         filename_prefix="translated",
     )
 
 
-@admin.display(description=_("Force update"))
+@admin.action(description=_("Force update"), permissions=["change"])
 def feed_force_update(modeladmin, request, queryset):
     logger.info("Call feed_force_update: %s", queryset)
 
@@ -205,7 +209,16 @@ def feed_force_update(modeladmin, request, queryset):
             instance.fetch_status = None
             instance.translation_status = None
             instance.translation_started_at = now
-            instance.save()
+            # Write back only the reset fields: a full save would clobber a
+            # concurrent worker's token billing or log lines with the stale
+            # in-memory copy this request loaded moments ago.
+            instance.save(
+                update_fields=[
+                    "fetch_status",
+                    "translation_status",
+                    "translation_started_at",
+                ]
+            )
         # Manual force-update clears backoff/auto-pause so pending entries
         # can be retried, while respecting explicitly paused entries and
         # keeping chunk resume caches intact.
@@ -220,146 +233,187 @@ def feed_force_update(modeladmin, request, queryset):
     )
 
 
-@admin.display(description=_("Recombine related feeds."))
+@admin.action(description=_("Recombine related feeds."), permissions=["change"])
 def tag_force_update(modeladmin, request, queryset):
     logger.info("Call tag_force_update: %s", queryset)
 
+    tags = list(queryset)
+    if not tags:
+        return
+
+    now = timezone.now()
     with transaction.atomic():
-        for instance in queryset:
-            # Force regeneration: cache_tag serves the cached feed otherwise.
-            bump_cache_version("tag", instance.pk)
-            task_manager.submit_task(
-                f"force_update_tag_{instance.slug}_xml",
-                cache_tag,
-                instance.slug,
-                "t",
-                "xml",
-            )
-            task_manager.submit_task(
-                f"force_update_tag_{instance.slug}_json",
-                cache_tag,
-                instance.slug,
-                "t",
-                "json",
-            )
-            instance.last_updated = timezone.now()
+        for instance in tags:
+            instance.last_updated = now
             instance.save(update_fields=["last_updated"])
 
+    # Bump cache versions and submit workers only after the DB update commits.
+    for instance in tags:
+        bump_cache_version("tag", instance.pk)
+        task_manager.submit_task(
+            f"force_update_tag_{instance.slug}_xml",
+            cache_tag,
+            instance.slug,
+            "t",
+            "xml",
+        )
+        task_manager.submit_task(
+            f"force_update_tag_{instance.slug}_json",
+            cache_tag,
+            instance.slug,
+            "t",
+            "json",
+        )
 
-@admin.display(description=_("Batch modification"))
+
+_UPDATE_FREQUENCY_CHOICES = (
+    (5, "5 min"),
+    (15, "15 min"),
+    (30, "30 min"),
+    (60, "hourly"),
+    (1440, "daily"),
+    (10080, "weekly"),
+)
+_VALID_UPDATE_FREQUENCIES = frozenset(val for val, _ in _UPDATE_FREQUENCY_CHOICES)
+
+
+def _batch_bool(value):
+    return value == "True"
+
+
+def _batch_update_frequency(value):
+    frequency = int(value)
+    if frequency not in _VALID_UPDATE_FREQUENCIES:
+        raise ValueError(
+            f"update frequency must be one of {sorted(_VALID_UPDATE_FREQUENCIES)}"
+        )
+    return frequency
+
+
+def _batch_summary_detail(value):
+    detail = float(value)
+    if not 0 <= detail <= 1:
+        raise ValueError("summary detail must be between 0 and 1")
+    return detail
+
+
+def _batch_max_posts(value):
+    max_posts = int(value)
+    if max_posts < 0:
+        raise ValueError("max posts must not be negative")
+    return max_posts
+
+
+# field -> (POST key holding the new value, parser)
+_BATCH_SIMPLE_FIELDS = {
+    "update_frequency": ("update_frequency_value", _batch_update_frequency),
+    "max_posts": ("max_posts_value", _batch_max_posts),
+    "target_language": ("target_language_value", str),
+    "translation_display": ("translation_display_value", int),
+    "summary_detail": ("summary_detail_value", _batch_summary_detail),
+    "additional_prompt": ("additional_prompt_value", str),
+    "fetch_article": ("fetch_article", _batch_bool),
+    "translate_title": ("translate_title", _batch_bool),
+    "translate_content": ("translate_content", _batch_bool),
+    "summary": ("summary", _batch_bool),
+}
+
+
+def _apply_feed_batch_modify(post_data, queryset):
+    def wants(field):
+        return post_data.get(field, "Keep") != "Keep"
+
+    update_fields = {}
+    for field, (value_field, parse) in _BATCH_SIMPLE_FIELDS.items():
+        value = post_data.get(value_field)
+        # An empty additional prompt is how the prompt gets cleared.
+        if wants(field) and (value or field == "additional_prompt"):
+            update_fields[field] = parse(value or "")
+
+    if wants("translator") and post_data.get("translator_value"):
+        content_type_id, object_id = map(int, post_data["translator_value"].split(":"))
+        update_fields["translator_content_type_id"] = content_type_id
+        update_fields["translator_object_id"] = object_id
+
+    if wants("summarizer") and post_data.get("summarizer_value"):
+        update_fields["summarizer_id"] = int(post_data["summarizer_value"])
+
+    tag_ids = (
+        [int(pk) for pk in post_data.getlist("tags_value")] if wants("tags") else []
+    )
+    filter_ids = (
+        [int(pk) for pk in post_data.getlist("filter_value")]
+        if wants("filter")
+        else []
+    )
+
+    # Materialize selected feed PKs up front: the changelist queryset may be
+    # filtered on a column or M2M being modified (e.g. tags or translate_title),
+    # so re-evaluating queryset after mutations would silently drop feeds from
+    # later updates and cache invalidation.
+    feed_ids = list(queryset.values_list("pk", flat=True))
+    if not feed_ids:
+        return []
+    target_qs = Feed.objects.filter(pk__in=feed_ids)
+    feeds = list(target_qs)
+
+    bump_targets: list[tuple[str, int]] = []
+
+    if tag_ids:
+        for feed in feeds:
+            # The feeds leaving a tag change that tag's merged feed too —
+            # bump old and new tags.
+            affected_tag_pks = set(feed.tags.values_list("pk", flat=True)) | set(
+                tag_ids
+            )
+            feed.tags.set(tag_ids)
+            bump_targets.extend(("tag", tag_pk) for tag_pk in affected_tag_pks)
+
+    if filter_ids:
+        for feed in feeds:
+            feed.filters.set(filter_ids)
+            bump_targets.append(("rss", feed.pk))
+            bump_targets.extend(
+                ("tag", tag_pk)
+                for tag_pk in feed.tags.filter(
+                    apply_feed_filters=True
+                ).values_list("pk", flat=True)
+            )
+
+    if update_fields:
+        target_qs.update(**update_fields)
+        # These fields change what the rendered feeds output (display
+        # mode, post window, translation options, frequency/TTL), so
+        # the same invalidation as tag/filter reassignment applies.
+        for feed in feeds:
+            bump_targets.append(("rss", feed.pk))
+            bump_targets.extend(
+                ("tag", tag_pk) for tag_pk in feed.tags.values_list("pk", flat=True)
+            )
+
+    return list(dict.fromkeys(bump_targets))
+
+
+@admin.action(description=_("Batch modification"), permissions=["change"])
 def feed_batch_modify(modeladmin, request, queryset):
     if "apply" in request.POST:
         logger.info("Apply feed_batch_modify")
-        post_data = request.POST
-        fields = {
-            "update_frequency": "update_frequency_value",
-            "max_posts": "max_posts_value",
-            "translator": "translator_value",
-            "target_language": "target_language_value",
-            "translation_display": "translation_display_value",
-            "summarizer": "summarizer_value",
-            "summary_detail": "summary_detail_value",
-            "additional_prompt": "additional_prompt_value",
-            "fetch_article": "fetch_article",
-            "tags": "tags_value",
-            "translate_title": "translate_title",
-            "translate_content": "translate_content",
-            "summary": "summary",
-            "filter": "filter_value",
-        }
-        field_types = {
-            "update_frequency": int,
-            "max_posts": int,
-            "target_language": str,
-            "translation_display": int,
-            "summary_detail": float,
-            "additional_prompt": str,
-            "fetch_article": literal_eval,
-            "translate_title": literal_eval,
-            "translate_content": literal_eval,
-            "summary": literal_eval,
-        }
-        translate_title = request.POST.get("translate_title", "Keep")
-        translate_content = request.POST.get("translate_content", "Keep")
-        summary = request.POST.get("summary", "Keep")
-
-        match translate_title:
-            case "Keep":
-                pass
-            case "True":
-                queryset.update(translate_title=True)
-            case "False":
-                queryset.update(translate_title=False)
-
-        match translate_content:
-            case "Keep":
-                pass
-            case "True":
-                queryset.update(translate_content=True)
-            case "False":
-                queryset.update(translate_content=False)
-
-        match summary:
-            case "Keep":
-                pass
-            case "True":
-                queryset.update(summary=True)
-            case "False":
-                queryset.update(summary=False)
-
-        update_fields = {}
-        for field, value_field in fields.items():
-            value = post_data.get(value_field)
-            if post_data.get(field, "Keep") != "Keep" and value:
-                match field:
-                    case "translator":
-                        content_type_id, object_id = map(int, value.split(":"))
-                        queryset.update(translator_content_type_id=content_type_id)
-                        queryset.update(translator_object_id=object_id)
-                    case "summarizer":
-                        # 直接使用 ForeignKey ID 进行更新
-                        queryset.update(summarizer_id=int(value))
-                    case "tags":
-                        tag_values = post_data.getlist(
-                            "tags_value"
-                        )  # 获取所有选中的 tag IDs（可能是多选）
-                        if tag_values:
-                            tag_ids = [int(id) for id in tag_values]  # 转换成整数列表
-                            for feed in queryset:
-                                # The feeds leaving a tag change that tag's
-                                # merged feed too — bump old and new tags.
-                                old_tag_pks = set(
-                                    feed.tags.values_list("pk", flat=True)
-                                )
-                                feed.tags.set(tag_ids)  # 批量更新每个 Feed 的 tags
-                                affected_tag_pks = old_tag_pks | set(
-                                    feed.tags.values_list("pk", flat=True)
-                                )
-                                for tag_pk in affected_tag_pks:
-                                    bump_cache_version("tag", tag_pk)
-                    case "filter":
-                        filter_values = post_data.getlist("filter_value")
-                        if filter_values:
-                            filter_ids = [int(id) for id in filter_values]
-                            for obj in queryset:
-                                obj.filters.set(filter_ids)
-                                bump_cache_version("rss", obj.pk)
-                                for tag_pk in obj.tags.filter(
-                                    apply_feed_filters=True
-                                ).values_list("pk", flat=True):
-                                    bump_cache_version("tag", tag_pk)
-                    case _:
-                        update_fields[field] = field_types.get(field, str)(value)
-
-        if update_fields:
-            queryset.update(**update_fields)
-            # These fields change what the rendered feeds output (display
-            # mode, post window, translation options, frequency/TTL), so
-            # the same invalidation as tag/filter reassignment applies.
-            for feed in queryset:
-                bump_cache_version("rss", feed.pk)
-                for tag_pk in feed.tags.values_list("pk", flat=True):
-                    bump_cache_version("tag", tag_pk)
+        try:
+            # All or nothing: a bad value must not leave half of the
+            # requested changes applied, and cache versions only bump
+            # after the transaction commits cleanly.
+            with transaction.atomic():
+                bump_targets = _apply_feed_batch_modify(request.POST, queryset)
+        except (ValueError, IntegrityError) as e:
+            modeladmin.message_user(
+                request,
+                _("Batch modification failed, nothing was changed: %(error)s")
+                % {"error": e},
+                messages.ERROR,
+            )
+        else:
+            for scope, key in bump_targets:
+                bump_cache_version(scope, key)
         return redirect(request.get_full_path())
 
     translator_choices = get_all_agent_choices()
@@ -380,21 +434,6 @@ def feed_batch_modify(modeladmin, request, queryset):
             "summary_engine_choices": summary_engine_choices,
             "filter_choices": filter_choices,
             "tags_choices": tags_choices,
-            "update_frequency_choices": [
-                (5, "5 min"),
-                (15, "15 min"),
-                (30, "30 min"),
-                (60, "hourly"),
-                (1440, "daily"),
-                (10080, "weekly"),
-            ],
+            "update_frequency_choices": list(_UPDATE_FREQUENCY_CHOICES),
         },
     )
-
-
-# @admin.display(description=_("Create Digest"))
-def create_digest(self, request, queryset):
-    selected_ids = queryset.values_list("id", flat=True)
-    ids_string = ",".join(str(id) for id in selected_ids)
-    url = reverse("admin:core_digest_add")
-    return HttpResponseRedirect(f"{url}?feed_ids={ids_string}")

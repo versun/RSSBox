@@ -16,7 +16,6 @@ from ..actions import (
     feed_force_update,
     tag_force_update,
     feed_batch_modify,
-    create_digest,
 )
 from unittest.mock import patch
 
@@ -223,22 +222,6 @@ class ActionsTestCase(TestCase):
             self.assertEqual(
                 root.find("head/title").text, "Translated Feeds | RSSBox"
             )
-
-    @patch("core.actions.reverse")
-    def test_create_digest_action(self, mock_reverse):
-        """Test create digest action."""
-        mock_reverse.return_value = "/admin/core/digest/add/"
-        feed2 = Feed.objects.create(
-            name="Feed 2", feed_url="https://example2.com/rss.xml"
-        )
-        queryset = Feed.objects.filter(id__in=[self.feed.id, feed2.id])
-
-        response = create_digest(self.modeladmin, self.factory.get("/"), queryset)
-
-        self.assertEqual(response.status_code, 302)
-        expected_ids = f"{self.feed.id},{feed2.id}"
-        self.assertIn(f"feed_ids={expected_ids}", response.url)
-        mock_reverse.assert_called_once_with("admin:core_digest_add")
 
     def test_opml_edge_cases(self):
         """Test OPML generation edge cases and error handling."""
@@ -500,23 +483,58 @@ class ActionsTestCase(TestCase):
         self.assertEqual(response.status_code, 302)
 
     def test_feed_batch_modify_invalid_field_values(self):
-        """Test batch modify with invalid field values."""
+        """An invalid value reports an error and applies none of the changes."""
+        tag = Tag.objects.create(name="Rolled Back Tag")
+        original_frequency = self.feed.update_frequency
         post_data = {
             "apply": "Apply",
+            "tags": "Change",
+            "tags_value": [str(tag.id)],
             "update_frequency": "Change",
             "update_frequency_value": "invalid_number",  # 无效数字
         }
         request = self._get_request_with_messages("POST", post_data)
         queryset = Feed.objects.filter(id=self.feed.id)
 
-        # 应该能够处理无效值而不崩溃
-        try:
-            response = feed_batch_modify(self.modeladmin, request, queryset)
-            # 如果成功处理，应该重定向
-            self.assertEqual(response.status_code, 302)
-        except (ValueError, TypeError):
-            # 如果抛出异常，测试也应该通过
-            pass
+        response = feed_batch_modify(self.modeladmin, request, queryset)
+
+        self.assertEqual(response.status_code, 302)
+        self.feed.refresh_from_db()
+        self.assertEqual(self.feed.update_frequency, original_frequency)
+        self.assertEqual(self.feed.tags.count(), 0)
+        self.assertEqual(len(list(request._messages)), 1)
+
+    def test_feed_batch_modify_rejects_out_of_range_summary_detail(self):
+        post_data = {
+            "apply": "Apply",
+            "summary_detail": "Change",
+            "summary_detail_value": "3",
+        }
+        request = self._get_request_with_messages("POST", post_data)
+        original_detail = self.feed.summary_detail
+
+        feed_batch_modify(
+            self.modeladmin, request, Feed.objects.filter(id=self.feed.id)
+        )
+
+        self.feed.refresh_from_db()
+        self.assertEqual(self.feed.summary_detail, original_detail)
+
+    def test_feed_batch_modify_can_clear_additional_prompt(self):
+        Feed.objects.filter(id=self.feed.id).update(additional_prompt="old prompt")
+        post_data = {
+            "apply": "Apply",
+            "additional_prompt": "Change",
+            "additional_prompt_value": "",
+        }
+        request = self._get_request_with_messages("POST", post_data)
+
+        feed_batch_modify(
+            self.modeladmin, request, Feed.objects.filter(id=self.feed.id)
+        )
+
+        self.feed.refresh_from_db()
+        self.assertEqual(self.feed.additional_prompt, "")
 
     def test_feed_batch_modify_single_feed_multiple_operations(self):
         """Test multiple operations on a single feed in one batch."""
@@ -550,3 +568,102 @@ class ActionsTestCase(TestCase):
         self.assertEqual(self.feed.update_frequency, 60)
         self.assertIn(tag, self.feed.tags.all())
         self.assertIn(filter_obj, self.feed.filters.all())
+
+    def test_feed_batch_modify_ignores_unrequested_tag_and_filter_values(self):
+        """When tags/filter stay 'Keep', stray values in POST must not fail the batch."""
+        post_data = {
+            "apply": "Apply",
+            "translate_title": "True",
+            "tags": "Keep",
+            "tags_value": ["not-an-int"],
+            "filter": "Keep",
+            "filter_value": [""],
+        }
+        request = self._get_request_with_messages("POST", post_data)
+        queryset = Feed.objects.filter(id=self.feed.id)
+
+        response = feed_batch_modify(self.modeladmin, request, queryset)
+
+        self.assertEqual(response.status_code, 302)
+        self.feed.refresh_from_db()
+        self.assertTrue(self.feed.translate_title)
+
+    def test_feed_batch_modify_rollback_does_not_bump_cache_versions(self):
+        """A failed batch update rolls back without prematurely bumping caches."""
+        tag = Tag.objects.create(name="Rollback Cache Tag")
+        post_data = {
+            "apply": "Apply",
+            "tags": "Change",
+            "tags_value": [str(tag.id)],
+            "max_posts": "Change",
+            "max_posts_value": "-5",
+        }
+        request = self._get_request_with_messages("POST", post_data)
+        queryset = Feed.objects.filter(id=self.feed.id)
+
+        with patch("core.actions.bump_cache_version") as bump:
+            feed_batch_modify(self.modeladmin, request, queryset)
+
+        bump.assert_not_called()
+        self.assertEqual(self.feed.tags.count(), 0)
+
+    def test_feed_batch_modify_rejects_invalid_update_frequency_bucket(self):
+        """Non-cron frequency buckets must be rejected rather than bypassing Feed.save()."""
+        original_frequency = self.feed.update_frequency
+        for bad_value in ("0", "-15", "20000"):
+            post_data = {
+                "apply": "Apply",
+                "update_frequency": "Change",
+                "update_frequency_value": bad_value,
+            }
+            request = self._get_request_with_messages("POST", post_data)
+            feed_batch_modify(
+                self.modeladmin, request, Feed.objects.filter(id=self.feed.id)
+            )
+            self.feed.refresh_from_db()
+            self.assertEqual(self.feed.update_frequency, original_frequency)
+
+    def test_feed_batch_modify_filtered_queryset_updates_all_fields_and_bumps_caches(
+        self,
+    ):
+        """Modifying fields that the changelist queryset filters on must not drop
+        subsequent updates or cache invalidations."""
+        tag1 = Tag.objects.create(name="Filter Tag 1")
+        tag2 = Tag.objects.create(name="Filter Tag 2")
+        self.feed.tags.add(tag1)
+
+        # Case 1: filtered by tags=tag1, changing tags -> tag2 AND summary -> True
+        filtered_by_tag = Feed.objects.filter(pk=self.feed.pk, tags=tag1)
+        post_data = {
+            "apply": "Apply",
+            "tags": "Change",
+            "tags_value": [str(tag2.pk)],
+            "summary": "True",
+        }
+        request = self._get_request_with_messages("POST", post_data)
+        with patch("core.actions.bump_cache_version") as bump:
+            feed_batch_modify(self.modeladmin, request, filtered_by_tag)
+
+        self.feed.refresh_from_db()
+        self.assertTrue(self.feed.summary)
+        self.assertEqual(list(self.feed.tags.values_list("pk", flat=True)), [tag2.pk])
+        bumped = {call.args for call in bump.call_args_list}
+        self.assertIn(("rss", self.feed.pk), bumped)
+        self.assertIn(("tag", tag1.pk), bumped)
+        self.assertIn(("tag", tag2.pk), bumped)
+
+        # Case 2: filtered by translate_title=False, changing translate_title -> True
+        filtered_by_flag = Feed.objects.filter(
+            pk=self.feed.pk, translate_title=False
+        )
+        request2 = self._get_request_with_messages(
+            "POST", {"apply": "Apply", "translate_title": "True"}
+        )
+        with patch("core.actions.bump_cache_version") as bump:
+            feed_batch_modify(self.modeladmin, request2, filtered_by_flag)
+
+        self.feed.refresh_from_db()
+        self.assertTrue(self.feed.translate_title)
+        bumped = {call.args for call in bump.call_args_list}
+        self.assertIn(("rss", self.feed.pk), bumped)
+        self.assertIn(("tag", tag2.pk), bumped)
