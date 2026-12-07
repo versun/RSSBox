@@ -1806,7 +1806,7 @@ class DeepLAgentAdvancedTest(TestCase):
         self.agent.server_url = "https://api-free.deepl.com"
         self.agent.proxy = "http://proxy.example.com:8080"
 
-        with patch("core.models.agent.deepl.Translator") as mock_translator:
+        with patch("core.models.agent.deepl.DeepLClient") as mock_translator:
             self.agent._init()
 
             mock_translator.assert_called_once_with(
@@ -1817,19 +1817,19 @@ class DeepLAgentAdvancedTest(TestCase):
 
     def test_deepl_agent_init_without_optional_params(self):
         """Test DeepLAgent _init method without optional parameters."""
-        with patch("core.models.agent.deepl.Translator") as mock_translator:
+        with patch("core.models.agent.deepl.DeepLClient") as mock_translator:
             self.agent._init()
 
             mock_translator.assert_called_once_with(
                 self.agent.api_key, server_url=None, proxy=None
             )
 
-    @patch("core.models.agent.deepl.Translator")
+    @patch("core.models.agent.deepl.DeepLClient")
     def test_validate_invalid_usage(self, mock_translator_class):
         """Test DeepLAgent validate when usage is invalid."""
         mock_translator_instance = MagicMock()
         mock_usage = MagicMock()
-        mock_usage.character.valid = False  # Invalid usage
+        mock_usage.character = None  # Invalid usage
         mock_translator_instance.get_usage.return_value = mock_usage
         mock_translator_class.return_value = mock_translator_instance
 
@@ -2426,7 +2426,7 @@ class DeepLAgentCoverageTest(TestCase):
 
     def test_deepl_agent_init_method(self):
         """Test DeepLAgent _init method to cover line 434-436."""
-        with patch("core.models.agent.deepl.Translator") as mock_translator:
+        with patch("core.models.agent.deepl.DeepLClient") as mock_translator:
             translator = self.agent._init()
 
             mock_translator.assert_called_once_with(
@@ -2435,12 +2435,11 @@ class DeepLAgentCoverageTest(TestCase):
                 proxy=self.agent.proxy,
             )
 
-    @patch("core.models.agent.deepl.Translator")
+    @patch("core.models.agent.deepl.DeepLClient")
     def test_validate_success_path(self, mock_translator_class):
         """Test DeepLAgent validate success to cover lines 439-453."""
         mock_translator_instance = MagicMock()
         mock_usage = MagicMock()
-        mock_usage.character.valid = True
         mock_translator_instance.get_usage.return_value = mock_usage
         mock_translator_class.return_value = mock_translator_instance
 
@@ -2451,12 +2450,12 @@ class DeepLAgentCoverageTest(TestCase):
         self.assertEqual(self.agent.log, "")
         self.assertTrue(self.agent.valid)
 
-    @patch("core.models.agent.deepl.Translator")
+    @patch("core.models.agent.deepl.DeepLClient")
     def test_validate_invalid_usage(self, mock_translator_class):
         """Test DeepLAgent validate when usage is invalid."""
         mock_translator_instance = MagicMock()
         mock_usage = MagicMock()
-        mock_usage.character.valid = False  # Invalid usage
+        mock_usage.character = None  # Invalid usage
         mock_translator_instance.get_usage.return_value = mock_usage
         mock_translator_class.return_value = mock_translator_instance
 
@@ -2466,7 +2465,7 @@ class DeepLAgentCoverageTest(TestCase):
         self.agent.refresh_from_db()
         self.assertFalse(self.agent.valid)
 
-    @patch("core.models.agent.deepl.Translator")
+    @patch("core.models.agent.deepl.DeepLClient")
     @patch("core.models.agent.logger")
     def test_validate_exception_handling(self, mock_logger, mock_translator_class):
         """Test DeepLAgent validate exception handling to cover lines 446-453."""
@@ -2482,7 +2481,7 @@ class DeepLAgentCoverageTest(TestCase):
         self.assertFalse(self.agent.valid)
         mock_logger.error.assert_called_once()
 
-    @patch("core.models.agent.deepl.Translator")
+    @patch("core.models.agent.deepl.DeepLClient")
     @patch("core.models.agent.logger")
     def test_translate_success_path(self, mock_logger, mock_translator_class):
         """Test DeepLAgent translate success to cover lines 456-478."""
@@ -2527,7 +2526,7 @@ class DeepLAgentCoverageTest(TestCase):
         )
         self.assertTrue(unsupported_lang_logged)
 
-    @patch("core.models.agent.deepl.Translator")
+    @patch("core.models.agent.deepl.DeepLClient")
     @patch("core.models.agent.logger")
     def test_translate_api_exception(self, mock_logger, mock_translator_class):
         """Test DeepLAgent translate API exception to cover lines 473-477."""

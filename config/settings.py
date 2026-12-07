@@ -93,7 +93,7 @@ INSTALLED_APPS = [
     "django.contrib.staticfiles",
     "core.apps.CoreConfig",
     "encrypted_model_fields",  # must set FIELD_ENCRYPTION_KEY value
-    "tagulous",
+    "django_tagulous",
 ]
 DEBUG_PLUGINS = [
     "debug_toolbar",
@@ -101,10 +101,10 @@ DEBUG_PLUGINS = [
 ]
 
 SERIALIZATION_MODULES = {
-    "xml": "tagulous.serializers.xml_serializer",
-    "json": "tagulous.serializers.json",
-    "python": "tagulous.serializers.python",
-    "yaml": "tagulous.serializers.pyyaml",
+    "xml": "django_tagulous.serializers.xml_serializer",
+    "json": "django_tagulous.serializers.json",
+    "python": "django_tagulous.serializers.python",
+    "yaml": "django_tagulous.serializers.pyyaml",
 }
 
 MIDDLEWARE = [

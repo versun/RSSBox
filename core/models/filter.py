@@ -4,7 +4,7 @@ from django.db.models.signals import pre_delete
 from django.dispatch import receiver
 from django.core.cache import cache
 from django.utils.translation import gettext_lazy as _
-from tagulous.models import TagField
+from django_tagulous.models import TagField
 from utils import text_handler
 import json
 from config import settings

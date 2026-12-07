@@ -3,7 +3,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils.translation import gettext_lazy as _
 from core.models import Filter, OpenAIAgent
-from tagulous.forms import TagField
+from django_tagulous.forms import TagField
 from django.forms import CheckboxSelectMultiple
 
 

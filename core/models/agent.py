@@ -1006,7 +1006,7 @@ class DeepLAgent(Agent):
         verbose_name_plural = "DeepL"
 
     def _init(self):
-        return deepl.Translator(
+        return deepl.DeepLClient(
             self.api_key, server_url=self.server_url, proxy=self.proxy
         )
 
@@ -1015,7 +1015,7 @@ class DeepLAgent(Agent):
         try:
             translator = self._init()
             usage = translator.get_usage()
-            if usage.character.valid:
+            if usage.character is not None:
                 self.log = ""
                 is_valid = True
         except Exception as e:
