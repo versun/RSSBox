@@ -11,6 +11,7 @@ from core.admin.filter_admin import FilterAdmin
 from core.cache import generate_atom_feed, merge_feeds_into_one_atom
 from core.forms.filter_form import FilterForm
 from core.models import Entry, Feed, Filter, FilterResult, OpenAIAgent, Tag
+from django.contrib.contenttypes.models import ContentType
 
 
 class FilterEvaluationWindowTests(TestCase):
@@ -52,7 +53,7 @@ class FilterEvaluationWindowTests(TestCase):
             "name": self.rule.name,
             "operation": Filter.EXCLUDE,
             "filter_method": Filter.AI_ONLY,
-            "agent": self.agent.pk,
+            "agent": f"{ContentType.objects.get_for_model(OpenAIAgent).id}:{self.agent.pk}",
             "filter_prompt": "New rule",
             "total_tokens": 0,
             "target_field": ["original_title"],

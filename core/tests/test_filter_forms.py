@@ -14,6 +14,7 @@ class FilterFormTest(TestCase):
         self.agent = OpenAIAgent.objects.create(
             name=f"Test Agent {uuid.uuid4()}", api_key="key", valid=True
         )
+        self.agent_value = f"{ContentType.objects.get_for_model(OpenAIAgent).id}:{self.agent.id}"
 
     def test_form_functionality(self):
         """Test form initial values and save processing."""
@@ -39,7 +40,7 @@ class FilterFormTest(TestCase):
             "operation": Filter.EXCLUDE,
             "filter_method": Filter.KEYWORD_ONLY,
             "target_field": ["original_content", "translated_title"],
-            "agent": self.agent.id,
+            "agent": self.agent_value,
             "keywords": "python, django",
         }
 

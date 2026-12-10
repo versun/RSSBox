@@ -4,20 +4,33 @@ from django.utils.html import format_html, format_html_join, mark_safe
 from django.urls import reverse
 from django.contrib.contenttypes.models import ContentType
 from core.models import OpenAIAgent, DeepLAgent, LibreTranslateAgent, TestAgent
+from core.models.decisions_agent import DecisionsAgent
 
 
-AGENT_MODELS = [OpenAIAgent, DeepLAgent, LibreTranslateAgent, TestAgent]
+AGENT_MODELS = [OpenAIAgent, DeepLAgent, LibreTranslateAgent, TestAgent, DecisionsAgent]
+TRANSLATOR_AGENT_MODELS = [OpenAIAgent, DeepLAgent, LibreTranslateAgent, TestAgent]
+FILTER_AGENT_MODELS = [OpenAIAgent, DecisionsAgent]
+
+
+def _agent_choices_for(models):
+    choices = []
+    for model in models:
+        content_type_id = ContentType.objects.get_for_model(model).id
+        for obj_id, obj_name in model.objects.filter(valid=True).values_list("id", "name"):
+            choices.append((f"{content_type_id}:{obj_id}", obj_name))
+    return choices
+
+
+def get_translator_agent_choices():
+    return _agent_choices_for(TRANSLATOR_AGENT_MODELS)
+
+
+def get_filter_agent_choices():
+    return _agent_choices_for(FILTER_AGENT_MODELS)
 
 
 def get_all_agent_choices():
-    """Choices ("<content_type_id>:<object_id>", name) for every valid agent."""
-    return [
-        (f"{ContentType.objects.get_for_model(model).id}:{obj_id}", obj_name)
-        for model in AGENT_MODELS
-        for obj_id, obj_name in model.objects.filter(valid=True).values_list(
-            "id", "name"
-        )
-    ]
+    return get_translator_agent_choices()
 
 
 def format_number(n):

@@ -108,10 +108,14 @@ class FilterFormTest(TestCase):
         )
         filter_obj = Filter.objects.create(name="F", agent=agent)
 
-        queryset = FilterForm(instance=filter_obj).fields["agent"].queryset
+        form = FilterForm(instance=filter_obj)
+        values = [value for value, _label in form.fields["agent"].choices]
+        agent_value = f"{ContentType.objects.get_for_model(OpenAIAgent).id}:{agent.id}"
+        other_value = f"{ContentType.objects.get_for_model(OpenAIAgent).id}:{other.id}"
 
-        assert agent in queryset
-        assert other not in queryset
+        assert agent_value in values
+        assert other_value not in values
+        assert form.fields["agent"].initial == agent_value
 
     def test_target_field_round_trip(self):
         filter_obj = Filter.objects.create(

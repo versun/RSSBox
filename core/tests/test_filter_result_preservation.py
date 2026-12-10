@@ -8,6 +8,7 @@ from django.utils import timezone
 from core.actions import clean_filter_results
 from core.forms.filter_form import FilterForm
 from core.models import Entry, Feed, Filter, FilterResult, OpenAIAgent
+from django.contrib.contenttypes.models import ContentType
 
 
 class FilterResultPreservationTests(TestCase):
@@ -55,7 +56,7 @@ class FilterResultPreservationTests(TestCase):
 
     def test_configuration_edits_preserve_decisions_across_feeds(self):
         changes = {
-            "agent_id": self.new_agent.pk,
+            "agent": self.new_agent,
             "filter_prompt": "New criterion",
             "filter_method": Filter.BOTH,
             "filter_original_title": False,
@@ -84,7 +85,7 @@ class FilterResultPreservationTests(TestCase):
                 "name": self.rule.name,
                 "operation": Filter.EXCLUDE,
                 "filter_method": Filter.AI_ONLY,
-                "agent": self.new_agent.pk,
+                "agent": f"{ContentType.objects.get_for_model(OpenAIAgent).id}:{self.new_agent.pk}",
                 "filter_prompt": "Changed criterion",
                 "total_tokens": 0,
                 "target_field": ["original_title"],
