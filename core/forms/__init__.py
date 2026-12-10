@@ -1,5 +1,5 @@
-from core.forms.agent_form import OpenAIAgentForm
+from core.forms.agent_form import DecisionsAgentForm, OpenAIAgentForm
 from core.forms.feed_form import FeedForm
 from core.forms.filter_form import FilterForm
 
-__all__ = ["FeedForm", "FilterForm", "OpenAIAgentForm"]
+__all__ = ["DecisionsAgentForm", "FeedForm", "FilterForm", "OpenAIAgentForm"]

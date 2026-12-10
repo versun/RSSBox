@@ -5,7 +5,8 @@ from django.utils.translation import gettext_lazy as _
 from django.conf import settings
 from django.db import transaction, close_old_connections
 from core.models.agent import OpenAIAgent, DeepLAgent, LibreTranslateAgent, TestAgent
-from core.forms import OpenAIAgentForm
+from core.models.decisions_agent import DecisionsAgent
+from core.forms import DecisionsAgentForm, OpenAIAgentForm
 from utils.modelAdmin_utils import render_log, status_icon
 from core.admin import core_admin_site
 from core.tasks.task_manager import task_manager
@@ -165,9 +166,63 @@ class TestAgentAdmin(AgentAdmin):
     readonly_fields = ["show_log"]
 
 
+class DecisionsAgentAdmin(AgentAdmin):
+    form = DecisionsAgentForm
+    change_form_template = "admin/change_form_with_tabs.html"
+    list_display = [
+        "name",
+        "is_valid",
+        "masked_api_key",
+        "model",
+        "question_type",
+        "base_url",
+    ]
+    readonly_fields = ["show_log"]
+    fieldsets = (
+        (
+            _("Model Information"),
+            {"fields": ("name", "api_key", "base_url", "endpoint_path", "model", "show_log")},
+        ),
+        (
+            _("Question"),
+            {
+                "fields": (
+                    "question_type",
+                    "question_id",
+                    "filter_instruction",
+                    "criteria_true",
+                    "criteria_false",
+                    "criteria_json",
+                    "threshold",
+                    "positive_choice",
+                    "score_threshold",
+                )
+            },
+        ),
+        (
+            _("Templates"),
+            {"fields": ("state_template", "instructions_template")},
+        ),
+        (
+            _("Advanced"),
+            {
+                "fields": (
+                    "extra_params",
+                    "custom_headers",
+                    "max_state_tokens",
+                    "max_state_chars",
+                    "request_timeout",
+                    "rate_limit_rpm",
+                )
+            },
+        ),
+    )
+
+
 core_admin_site.register(OpenAIAgent, OpenAIAgentAdmin)
 core_admin_site.register(DeepLAgent, DeepLAgentAdmin)
 core_admin_site.register(LibreTranslateAgent, LibreTranslateAgentAdmin)
+core_admin_site.register(DecisionsAgent, DecisionsAgentAdmin)
 
 if settings.DEBUG:
     core_admin_site.register(TestAgent, TestAgentAdmin)

@@ -8,5 +8,6 @@ from core.models.agent import (
     LibreTranslateAgent,
     TestAgent,
 )
+from core.models.decisions_agent import DecisionsAgent
 from core.models.tag import Tag
 from core.models.digest import Digest
