@@ -335,6 +335,17 @@ class ParseResponseTests(SimpleTestCase):
         with self.assertRaises(DecisionsResponseError):
             self.parse_choice({"type": "choice", "choice": "keep"})
 
+    def test_choice_threshold_boundary_passes(self):
+        answer = {
+            "type": "choice",
+            "choice": "keep",
+            "confidence": 0.5,
+            "probabilities": {"keep": 0.5, "drop": 0.5},
+        }
+        result = self.parse_choice(answer, threshold=0.5)
+        self.assertTrue(result["passed"])
+        self.assertAlmostEqual(result["probability"], 0.5)
+
     def test_score_pass_and_block(self):
         high = self.parse_score(
             {"type": "score", "score": 2.7, "confidence": 0.9},
@@ -350,6 +361,14 @@ class ParseResponseTests(SimpleTestCase):
         at = self.parse_score({"type": "score", "score": 2.0}, score_threshold=2.0)
         self.assertTrue(at["passed"])
 
+    def test_score_missing_value_raises(self):
+        with self.assertRaises(DecisionsResponseError) as ctx:
+            self.parse_score(
+                {"type": "score", "confidence": 0.9},
+                {"input_tokens": 9, "output_tokens": 1},
+            )
+        self.assertEqual(ctx.exception.tokens_used, 10)
+
     def test_score_non_numeric_raises(self):
         with self.assertRaises(DecisionsResponseError):
             self.parse_score({"type": "score", "score": "high"})
@@ -361,5 +380,21 @@ class ParseResponseTests(SimpleTestCase):
             self.parse_noul(
                 {"type": "noul", "noul": 0.9},
                 {"input_tokens": "lots", "output_tokens": 1},
+            )
+        self.assertEqual(ctx.exception.tokens_used, 0)
+
+    def test_negative_usage_raises_with_zero_tokens_used(self):
+        with self.assertRaises(DecisionsResponseError) as ctx:
+            self.parse_noul(
+                {"type": "noul", "noul": 0.9},
+                {"input_tokens": -1, "output_tokens": 1},
+            )
+        self.assertEqual(ctx.exception.tokens_used, 0)
+
+    def test_bool_usage_raises_with_zero_tokens_used(self):
+        with self.assertRaises(DecisionsResponseError) as ctx:
+            self.parse_noul(
+                {"type": "noul", "noul": 0.9},
+                {"input_tokens": True, "output_tokens": 1},
             )
         self.assertEqual(ctx.exception.tokens_used, 0)
