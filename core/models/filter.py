@@ -3,6 +3,9 @@ from django.db import models, transaction
 from django.db.models.signals import pre_delete
 from django.dispatch import receiver
 from django.core.cache import cache
+from django.contrib.contenttypes.fields import GenericForeignKey
+from django.contrib.contenttypes.models import ContentType
+from django.core.exceptions import ValidationError
 from django.utils.translation import gettext_lazy as _
 from django_tagulous.models import TagField
 from utils import text_handler
@@ -47,16 +50,18 @@ class Filter(models.Model):
         help_text=_("Keywords to filter entries. "),
     )
 
-    agent = models.ForeignKey(
-        "OpenAIAgent",
+    agent_content_type = models.ForeignKey(
+        ContentType,
         on_delete=models.SET_NULL,
         null=True,
         blank=True,
         default=None,
-        related_name="filters",
-        verbose_name=_("AI Agent"),
-        help_text=_("Select a valid OpenAI agent for filtering"),
+        related_name="filter_agents",
     )
+    agent_object_id = models.PositiveIntegerField(
+        null=True, blank=True, default=None
+    )
+    agent = GenericForeignKey("agent_content_type", "agent_object_id")
     filter_prompt = models.TextField(
         _("Filter Prompt"),
         blank=True,
@@ -107,6 +112,29 @@ class Filter(models.Model):
         ),
     )
     total_tokens = models.PositiveIntegerField(_("Tokens Cost"), default=0)
+
+    @property
+    def has_ai_agent(self) -> bool:
+        return bool(self.agent_content_type_id and self.agent_object_id)
+
+    def clean(self):
+        super().clean()
+        if self.has_ai_agent:
+            from core.models.agent import OpenAIAgent
+            from core.models.decisions_agent import DecisionsAgent
+
+            allowed = (OpenAIAgent, DecisionsAgent)
+            if self.agent_content_type_id not in [
+                ContentType.objects.get_for_model(model).id for model in allowed
+            ]:
+                raise ValidationError(
+                    {"agent": _("Filter agent must be an OpenAI or Decisions agent.")}
+                )
+            target = self.agent
+            if target is None or not isinstance(target, allowed):
+                raise ValidationError(
+                    {"agent": _("Selected filter agent does not exist.")}
+                )
 
     def __str__(self):
         return f"{self.name}"
@@ -202,7 +230,7 @@ class Filter(models.Model):
         :param queryset: 要过滤的查询集
         :return: 过滤后的查询集
         """
-        if not self.agent_id:
+        if not self.has_ai_agent:
             # No agent configured: fail open like an AI failure instead of
             # silently hiding every entry behind an unconfigured filter.
             return queryset, 0
@@ -246,6 +274,11 @@ class Filter(models.Model):
             self.total_tokens += tokens
 
         return queryset
+
+    def needs_re_evaluation(self, result, entry):
+        return result.passed is None or bool(
+            entry.updated and entry.updated > result.last_updated
+        )
 
     def needs_re_evaluation(self, result, entry):
         """未评估过，或条目内容在上次评估后更新过"""
@@ -293,6 +326,24 @@ class Filter(models.Model):
 def _invalidate_caches_on_filter_delete(sender, instance: Filter, **kwargs):
     """Invalidate dependent feed/tag caches before M2M rows are cascade-deleted."""
     instance.invalidate_related_caches()
+
+
+def _clear_filter_links_before_agent_delete(sender, instance, **kwargs):
+    content_type = ContentType.objects.get_for_model(sender)
+    Filter.objects.filter(
+        agent_content_type=content_type, agent_object_id=instance.pk
+    ).update(agent_content_type=None, agent_object_id=None)
+
+
+def _register_agent_delete_receivers():
+    from core.models.agent import OpenAIAgent
+    from core.models.decisions_agent import DecisionsAgent
+
+    pre_delete.connect(_clear_filter_links_before_agent_delete, sender=OpenAIAgent, dispatch_uid="filter_clear_openai_agent")
+    pre_delete.connect(_clear_filter_links_before_agent_delete, sender=DecisionsAgent, dispatch_uid="filter_clear_decisions_agent")
+
+
+_register_agent_delete_receivers()
 
 
 def _cache_version_key(scope: str, key) -> str:

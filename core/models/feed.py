@@ -246,7 +246,7 @@ class Feed(models.Model):
     def filtered_entries(self):
         queryset = self.entries.all()
         filters = list(self.filters.all())
-        if any(f.filter_method in (f.AI_ONLY, f.BOTH) and f.agent_id for f in filters):
+        if any(f.filter_method in (f.AI_ONLY, f.BOTH) and f.has_ai_agent for f in filters):
             recent_ids = queryset.order_by("-pubdate", "-pk").values("pk")[:max(0, self.max_posts)]
             queryset = queryset.filter(pk__in=recent_ids)
         for filter_obj in filters:
