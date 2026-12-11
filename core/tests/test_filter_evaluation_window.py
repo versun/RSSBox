@@ -3,6 +3,7 @@ from unittest.mock import Mock, patch
 from xml.etree import ElementTree
 
 from django.contrib.admin.sites import AdminSite
+from django.contrib.contenttypes.models import ContentType
 from django.test import TestCase
 from django.utils import timezone
 
@@ -48,11 +49,12 @@ class FilterEvaluationWindowTests(TestCase):
                 )
 
     def form(self, reevaluate=False):
+        ct = ContentType.objects.get_for_model(OpenAIAgent)
         data = {
             "name": self.rule.name,
             "operation": Filter.EXCLUDE,
             "filter_method": Filter.AI_ONLY,
-            "agent": self.agent.pk,
+            "agent": f"{ct.id}:{self.agent.pk}",
             "filter_prompt": "New rule",
             "total_tokens": 0,
             "target_field": ["original_title"],

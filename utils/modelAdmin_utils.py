@@ -3,17 +3,58 @@ import re
 from django.utils.html import format_html, format_html_join, mark_safe
 from django.urls import reverse
 from django.contrib.contenttypes.models import ContentType
-from core.models import OpenAIAgent, DeepLAgent, LibreTranslateAgent, TestAgent
+from core.models import (
+    DeepLAgent,
+    DecisionsAgent,
+    LibreTranslateAgent,
+    OpenAIAgent,
+    TestAgent,
+)
 
 
-AGENT_MODELS = [OpenAIAgent, DeepLAgent, LibreTranslateAgent, TestAgent]
+AGENT_MODELS = [OpenAIAgent, DecisionsAgent, DeepLAgent, LibreTranslateAgent, TestAgent]
+TRANSLATOR_AGENT_MODELS = [OpenAIAgent, DeepLAgent, LibreTranslateAgent, TestAgent]
+FILTER_AGENT_MODELS = [OpenAIAgent, DecisionsAgent]
+
+_FILTER_AGENT_PREFIXES = {
+    OpenAIAgent: "OpenAI",
+    DecisionsAgent: "Decisions",
+}
+
+
+def _agent_choices_for_models(models):
+    return [
+        (f"{ContentType.objects.get_for_model(model).id}:{obj_id}", obj_name)
+        for model in models
+        for obj_id, obj_name in model.objects.filter(valid=True).values_list(
+            "id", "name"
+        )
+    ]
 
 
 def get_all_agent_choices():
     """Choices ("<content_type_id>:<object_id>", name) for every valid agent."""
+    return _agent_choices_for_models(AGENT_MODELS)
+
+
+def get_translator_agent_choices():
+    """Choices ("<content_type_id>:<object_id>", name) for valid translator agents."""
+    return _agent_choices_for_models(TRANSLATOR_AGENT_MODELS)
+
+
+def format_filter_agent_label(model, name: str) -> str:
+    prefix = _FILTER_AGENT_PREFIXES.get(model, model._meta.verbose_name)
+    return f"[{prefix}] {name}"
+
+
+def get_filter_agent_choices():
+    """Choices ("<content_type_id>:<object_id>", "[Type] name") for valid filter agents."""
     return [
-        (f"{ContentType.objects.get_for_model(model).id}:{obj_id}", obj_name)
-        for model in AGENT_MODELS
+        (
+            f"{ContentType.objects.get_for_model(model).id}:{obj_id}",
+            format_filter_agent_label(model, obj_name),
+        )
+        for model in FILTER_AGENT_MODELS
         for obj_id, obj_name in model.objects.filter(valid=True).values_list(
             "id", "name"
         )

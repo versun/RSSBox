@@ -429,7 +429,8 @@ def merge_feeds_into_one_atom(tag: str, feeds: list[Feed], feed_type="t"):
         filtered_entries = all_entries
     else:
         if any(
-            f.filter_method in (f.AI_ONLY, f.BOTH) and f.agent_id for f in tag_filters
+            f.filter_method in (f.AI_ONLY, f.BOTH) and f.has_ai_agent
+            for f in tag_filters
         ):
             # Bound AI work before evaluating filters, not just the final output.
             all_entries = all_entries[:100]

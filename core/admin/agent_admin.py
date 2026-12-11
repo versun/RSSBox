@@ -5,7 +5,8 @@ from django.utils.translation import gettext_lazy as _
 from django.conf import settings
 from django.db import transaction, close_old_connections
 from core.models.agent import OpenAIAgent, DeepLAgent, LibreTranslateAgent, TestAgent
-from core.forms import OpenAIAgentForm
+from core.models.decisions_agent import DecisionsAgent
+from core.forms import DecisionsAgentForm, OpenAIAgentForm
 from utils.modelAdmin_utils import render_log, status_icon
 from core.admin import core_admin_site
 from core.tasks.task_manager import task_manager
@@ -165,7 +166,53 @@ class TestAgentAdmin(AgentAdmin):
     readonly_fields = ["show_log"]
 
 
+class DecisionsAgentAdmin(AgentAdmin):
+    form = DecisionsAgentForm
+    change_form_template = "admin/change_form_with_tabs.html"
+    list_display = [
+        "name",
+        "is_valid",
+        "masked_api_key",
+        "model",
+        "base_url",
+        "endpoint_path",
+    ]
+    readonly_fields = ["show_log"]
+    fieldsets = (
+        (
+            _("Model Information"),
+            {
+                "description": _(
+                    "Decisions agents connect to System One / Decisions APIs and are "
+                    "used exclusively by Filters (not translation, summary, or digest)."
+                ),
+                "fields": (
+                    "name",
+                    "api_key",
+                    "base_url",
+                    "endpoint_path",
+                    "model",
+                    "show_log",
+                ),
+            },
+        ),
+        (
+            _("Advanced"),
+            {
+                "fields": (
+                    "extra_params",
+                    "custom_headers",
+                    "max_state_chars",
+                    "rate_limit_rpm",
+                    "request_timeout",
+                )
+            },
+        ),
+    )
+
+
 core_admin_site.register(OpenAIAgent, OpenAIAgentAdmin)
+core_admin_site.register(DecisionsAgent, DecisionsAgentAdmin)
 core_admin_site.register(DeepLAgent, DeepLAgentAdmin)
 core_admin_site.register(LibreTranslateAgent, LibreTranslateAgentAdmin)
 

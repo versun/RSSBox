@@ -17,6 +17,16 @@ _FILTER_OUTPUT_FIELDS = frozenset(
         "target_field",
         "agent",
         "filter_prompt",
+        "decision_question_type",
+        "decision_question_id",
+        "decision_criteria_true",
+        "decision_criteria_false",
+        "decision_criteria_json",
+        "decision_threshold",
+        "decision_positive_choice",
+        "decision_score_threshold",
+        "decision_state_template",
+        "decision_instructions_template",
     }
 )
 
@@ -51,7 +61,35 @@ class FilterAdmin(admin.ModelAdmin):
         ),
         (
             _("AI"),
-            {"fields": ("agent", "filter_prompt", "reevaluate_existing", "tokens_info")},
+            {
+                "fields": (
+                    "agent",
+                    "filter_prompt",
+                    "reevaluate_existing",
+                    "tokens_info",
+                )
+            },
+        ),
+        (
+            _("Decisions"),
+            {
+                "description": _(
+                    "These rules apply only when a Decisions (System One) agent "
+                    "is selected as the AI Agent."
+                ),
+                "fields": (
+                    "decision_question_type",
+                    "decision_question_id",
+                    "decision_threshold",
+                    "decision_criteria_true",
+                    "decision_criteria_false",
+                    "decision_criteria_json",
+                    "decision_positive_choice",
+                    "decision_score_threshold",
+                    "decision_state_template",
+                    "decision_instructions_template",
+                ),
+            },
         ),
     )
 
@@ -60,7 +98,11 @@ class FilterAdmin(admin.ModelAdmin):
         # if reevaluate_existing didn't already invalidate caches, bump them
         # for any rule change so rendered feeds don't stay stale until TTL.
         super().save_related(request, form, formsets, change)
-        if not change or getattr(form, "_reevaluated", False):
+        if (
+            not change
+            or getattr(form, "_reevaluated", False) is True
+            or getattr(form, "_caches_invalidated", False) is True
+        ):
             return
         changed = set(getattr(form, "changed_data", ()) or ())
         if changed & _FILTER_OUTPUT_FIELDS:

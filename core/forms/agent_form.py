@@ -2,6 +2,7 @@ from django import forms
 from django.template.loader import render_to_string
 
 from core.models.agent import OpenAIAgent
+from core.models.decisions_agent import DecisionsAgent
 
 
 class CustomHeadersWidget(forms.Textarea):
@@ -32,6 +33,15 @@ class CustomHeadersWidget(forms.Textarea):
 class OpenAIAgentForm(forms.ModelForm):
     class Meta:
         model = OpenAIAgent
+        fields = "__all__"
+        widgets = {
+            "custom_headers": CustomHeadersWidget(),
+        }
+
+
+class DecisionsAgentForm(forms.ModelForm):
+    class Meta:
+        model = DecisionsAgent
         fields = "__all__"
         widgets = {
             "custom_headers": CustomHeadersWidget(),

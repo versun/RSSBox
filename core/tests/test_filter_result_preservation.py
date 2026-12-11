@@ -2,6 +2,7 @@ import json
 from datetime import timedelta
 from unittest.mock import Mock, patch
 
+from django.contrib.contenttypes.models import ContentType
 from django.test import TestCase
 from django.utils import timezone
 
@@ -78,13 +79,14 @@ class FilterResultPreservationTests(TestCase):
                     ai.assert_not_called()
 
     def test_form_edits_use_new_settings_only_for_unclassified_entries(self):
+        ct = ContentType.objects.get_for_model(OpenAIAgent)
         form = FilterForm(
             instance=self.rule,
             data={
                 "name": self.rule.name,
                 "operation": Filter.EXCLUDE,
                 "filter_method": Filter.AI_ONLY,
-                "agent": self.new_agent.pk,
+                "agent": f"{ct.id}:{self.new_agent.pk}",
                 "filter_prompt": "Changed criterion",
                 "total_tokens": 0,
                 "target_field": ["original_title"],

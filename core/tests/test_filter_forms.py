@@ -33,13 +33,14 @@ class FilterFormTest(TestCase):
         assert set(form.fields["target_field"].initial) == expected_targets
 
         # Test save processes custom fields
+        ct = ContentType.objects.get_for_model(OpenAIAgent)
         form_data = {
             "total_tokens": 0,
             "name": "My Filter",
             "operation": Filter.EXCLUDE,
             "filter_method": Filter.KEYWORD_ONLY,
             "target_field": ["original_content", "translated_title"],
-            "agent": self.agent.id,
+            "agent": f"{ct.id}:{self.agent.id}",
             "keywords": "python, django",
         }
 

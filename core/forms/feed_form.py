@@ -3,7 +3,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils.translation import gettext_lazy as _
 from core.models import Feed, OpenAIAgent
-from utils.modelAdmin_utils import get_all_agent_choices
+from utils.modelAdmin_utils import get_translator_agent_choices
 
 
 class FeedForm(forms.ModelForm):
@@ -55,7 +55,7 @@ class FeedForm(forms.ModelForm):
         # An agent is not valid while it is being re-validated (or after it
         # failed). The feed's current agents must stay selectable, or simply
         # saving the feed in that window would silently unset them.
-        agent_choices = get_all_agent_choices()
+        agent_choices = get_translator_agent_choices()
         if instance.translator_content_type_id and instance.translator_object_id:
             current = (
                 f"{instance.translator_content_type_id}:{instance.translator_object_id}"

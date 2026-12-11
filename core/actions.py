@@ -4,13 +4,17 @@ from email.utils import format_datetime
 from django.utils import timezone
 
 from django.contrib import admin, messages
+from django.contrib.contenttypes.models import ContentType
 from django.shortcuts import render, redirect
 from django.http import HttpResponse
 from django.db import IntegrityError, transaction
 from django.utils.translation import gettext_lazy as _
 from django.conf import settings
 from lxml import etree
-from utils.modelAdmin_utils import get_all_agent_choices
+from utils.modelAdmin_utils import (
+    TRANSLATOR_AGENT_MODELS,
+    get_translator_agent_choices,
+)
 from core.admin import core_admin_site
 from core.models import (
     EntryTaskState,
@@ -332,6 +336,17 @@ def _apply_feed_batch_modify(post_data, queryset):
 
     if wants("translator") and post_data.get("translator_value"):
         content_type_id, object_id = map(int, post_data["translator_value"].split(":"))
+        allowed_translator_models = {
+            ContentType.objects.get_for_model(model).id: model
+            for model in TRANSLATOR_AGENT_MODELS
+        }
+        translator_model = allowed_translator_models.get(content_type_id)
+        if translator_model is None:
+            raise ValueError(
+                "Selected translator is not a valid translator agent type."
+            )
+        if not translator_model.objects.filter(pk=object_id).exists():
+            raise ValueError("Selected translator agent does not exist.")
         update_fields["translator_content_type_id"] = content_type_id
         update_fields["translator_object_id"] = object_id
 
@@ -416,7 +431,7 @@ def feed_batch_modify(modeladmin, request, queryset):
                 bump_cache_version(scope, key)
         return redirect(request.get_full_path())
 
-    translator_choices = get_all_agent_choices()
+    translator_choices = get_translator_agent_choices()
     # 为 summarizer 提供直接的选择项，格式为 (id, name)
     summary_engine_choices = [
         (str(agent.id), agent.name) for agent in OpenAIAgent.objects.filter(valid=True)

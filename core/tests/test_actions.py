@@ -1,11 +1,12 @@
 from django.test import TestCase
 from django.test.client import RequestFactory
 from django.contrib.admin import ModelAdmin
+from django.contrib.contenttypes.models import ContentType
 from django.contrib.messages.storage.fallback import FallbackStorage
 from lxml import etree
 import uuid
 
-from ..models import Feed, Entry, Tag, Filter
+from ..models import DecisionsAgent, Feed, Entry, Tag, Filter, OpenAIAgent
 from ..actions import (
     clean_translated_content,
     _generate_opml_feed,
@@ -150,7 +151,7 @@ class ActionsTestCase(TestCase):
         self.assertTrue(self.feed.translate_title)
         self.assertFalse(self.feed.summary)
 
-    @patch("core.actions.get_all_agent_choices", return_value=[])
+    @patch("core.actions.get_translator_agent_choices", return_value=[])
     def test_feed_batch_modify_other_fields(self, mock_all_agents):
         """Test batch modify for non-boolean fields."""
         tag = Tag.objects.create(name="New Tag")
@@ -271,16 +272,15 @@ class ActionsTestCase(TestCase):
         self.assertFalse(self.feed.summary)
 
         # Test translator/summarizer fields - 需要先创建OpenAIAgent
-        from core.models import OpenAIAgent
-
         agent = OpenAIAgent.objects.create(
             name=f"Test Agent {uuid.uuid4()}", api_key="test_key", valid=True
         )
+        openai_ct = ContentType.objects.get_for_model(OpenAIAgent)
 
         post_data = {
             "apply": "Apply",
             "translator": "Change",
-            "translator_value": "1:5",
+            "translator_value": f"{openai_ct.id}:{agent.id}",
             "summarizer": "Change",
             "summarizer_value": str(agent.id),
         }
@@ -290,8 +290,8 @@ class ActionsTestCase(TestCase):
 
         self.assertEqual(response.status_code, 302)
         self.feed.refresh_from_db()
-        self.assertEqual(self.feed.translator_content_type_id, 1)
-        self.assertEqual(self.feed.translator_object_id, 5)
+        self.assertEqual(self.feed.translator_content_type_id, openai_ct.id)
+        self.assertEqual(self.feed.translator_object_id, agent.id)
         self.assertEqual(self.feed.summarizer_id, agent.id)
 
         # Test filter assignment
@@ -312,7 +312,7 @@ class ActionsTestCase(TestCase):
         self.assertIn(filter1, feed_filters)
         self.assertIn(filter2, feed_filters)
 
-    @patch("core.actions.get_all_agent_choices", return_value=[])
+    @patch("core.actions.get_translator_agent_choices", return_value=[])
     @patch("core.actions.core_admin_site.each_context", return_value={})
     def test_feed_batch_modify_form_render(self, mock_context, mock_all_agents):
         """Test batch modify form rendering."""
@@ -667,3 +667,45 @@ class ActionsTestCase(TestCase):
         bumped = {call.args for call in bump.call_args_list}
         self.assertIn(("rss", self.feed.pk), bumped)
         self.assertIn(("tag", tag2.pk), bumped)
+
+    def test_feed_batch_modify_rejects_decisions_agent_and_missing_translator(self):
+        """DecisionsAgent (filter-only) and nonexistent translator IDs must be rejected."""
+        decisions_agent = DecisionsAgent.objects.create(
+            name=f"Decisions {uuid.uuid4()}", api_key="dec-key", valid=True
+        )
+        decisions_ct = ContentType.objects.get_for_model(DecisionsAgent)
+        openai_ct = ContentType.objects.get_for_model(OpenAIAgent)
+        queryset = Feed.objects.filter(id=self.feed.id)
+
+        # Submitting DecisionsAgent as translator rolls back the entire batch
+        post_data = {
+            "apply": "Apply",
+            "translate_title": "True",
+            "translator": "Change",
+            "translator_value": f"{decisions_ct.id}:{decisions_agent.id}",
+        }
+        request = self._get_request_with_messages("POST", post_data)
+        with patch("core.actions.bump_cache_version") as bump:
+            response = feed_batch_modify(self.modeladmin, request, queryset)
+
+        self.assertEqual(response.status_code, 302)
+        self.feed.refresh_from_db()
+        self.assertFalse(self.feed.translate_title)
+        self.assertIsNone(self.feed.translator_content_type_id)
+        self.assertIsNone(self.feed.translator_object_id)
+        bump.assert_not_called()
+        self.assertEqual(len(list(request._messages)), 1)
+
+        # Nonexistent OpenAIAgent ID is also rejected cleanly
+        post_data_missing = {
+            "apply": "Apply",
+            "translator": "Change",
+            "translator_value": f"{openai_ct.id}:999999",
+        }
+        request2 = self._get_request_with_messages("POST", post_data_missing)
+        response2 = feed_batch_modify(self.modeladmin, request2, queryset)
+        self.assertEqual(response2.status_code, 302)
+        self.feed.refresh_from_db()
+        self.assertIsNone(self.feed.translator_content_type_id)
+        self.assertIsNone(self.feed.translator_object_id)
+        self.assertEqual(len(list(request2._messages)), 1)

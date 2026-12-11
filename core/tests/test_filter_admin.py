@@ -98,7 +98,7 @@ class FilterAdminTestCase(TestCase):
 
     def test_fieldsets_structure(self):
         """Test FilterAdmin fieldsets configuration."""
-        expected_fieldsets = 3
+        expected_fieldsets = 4
         self.assertEqual(len(self.admin.fieldsets), expected_fieldsets)
 
         # 验证第一个fieldset
@@ -120,3 +120,9 @@ class FilterAdminTestCase(TestCase):
         self.assertIn("agent", third_fieldset[1]["fields"])
         self.assertIn("filter_prompt", third_fieldset[1]["fields"])
         self.assertIn("tokens_info", third_fieldset[1]["fields"])
+
+        # 验证第四个fieldset
+        fourth_fieldset = self.admin.fieldsets[3]
+        self.assertEqual(fourth_fieldset[0], "Decisions")
+        self.assertIn("decision_question_type", fourth_fieldset[1]["fields"])
+        self.assertIn("decision_threshold", fourth_fieldset[1]["fields"])
