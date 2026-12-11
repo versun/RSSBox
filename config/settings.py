@@ -30,6 +30,14 @@ with open(BASE_DIR / "pyproject.toml", "rb") as f:
 LT_TIMEOUT=int(os.environ.get("LT_TIMEOUT", '5'))
 SQLITE_TIMEOUT=float(os.environ.get("SQLITE_TIMEOUT", "30"))
 OPENAI_API_TIMEOUT = float(os.environ.get("OPENAI_API_TIMEOUT", "120"))
+try:
+    DECISIONS_API_TIMEOUT = float(os.environ.get("DECISIONS_API_TIMEOUT", "30"))
+    if not (math.isfinite(DECISIONS_API_TIMEOUT) and DECISIONS_API_TIMEOUT > 0):
+        raise ValueError
+except ValueError:
+    raise ValueError(
+        "DECISIONS_API_TIMEOUT must be a positive, finite number of seconds"
+    )
 OPENAI_API_MAX_RETRIES = max(0, int(os.environ.get("OPENAI_API_MAX_RETRIES", "0")))
 OPENAI_MAX_OUTPUT_TOKENS = max(
     256, int(os.environ.get("OPENAI_MAX_OUTPUT_TOKENS", "16384"))
@@ -391,3 +399,9 @@ output_format_for_filter_prompt = """
   - Discarded IDs
   - Additional text
 """
+
+default_decisions_filter_prompt = (
+    "Should this RSS article be kept for the reader? "
+    "Return true only if the article is substantive, informative, and free of "
+    "advertisements, sponsorships, affiliate promotions, or sensational clickbait."
+)
