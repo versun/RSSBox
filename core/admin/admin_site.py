@@ -5,7 +5,11 @@ from django.utils.translation import gettext_lazy as _
 from django.urls import path
 from django.conf import settings
 from core.models.agent import TestAgent
-from utils.modelAdmin_utils import AGENT_MODELS, status_icon
+from utils.modelAdmin_utils import (
+    AGENT_MODELS,
+    get_agent_capabilities,
+    status_icon,
+)
 from django.shortcuts import redirect, render
 
 from core.models import Entry, Feed, Filter, Tag, Digest, EntryTaskState
@@ -188,6 +192,7 @@ def agent_list(request):
             "name": obj_name,
             "valid": status_icon(obj_valid),
             "provider": model._meta.verbose_name,
+            "capabilities": get_agent_capabilities(model),
         }
         for model in _agent_models()
         for obj_id, obj_name, obj_valid in model.objects.order_by("name").values_list(
@@ -196,7 +201,7 @@ def agent_list(request):
     ]
     context = {
         **core_admin_site.each_context(request),
-        "title": "Agent",
+        "title": _("Agents"),
         "agents": agents,
     }
     return render(request, "admin/agent.html", context)
@@ -213,11 +218,13 @@ def agent_add(request):
         {
             "table_name": model._meta.model_name,
             "provider": model._meta.verbose_name,
+            "capabilities": get_agent_capabilities(model),
         }
         for model in _agent_models()
     ]
     context = {
         **core_admin_site.each_context(request),
+        "title": _("Add Agent"),
         "agent_choices": agent_choices,
     }
     return render(request, "admin/agent_add.html", context)

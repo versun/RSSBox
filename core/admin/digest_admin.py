@@ -11,7 +11,12 @@ from core.models.agent import OpenAIAgent
 from core.admin.admin_site import core_admin_site
 from core.tasks.generate_digests import DigestGenerator
 from core.tasks.task_manager import task_manager
-from utils.modelAdmin_utils import render_change_links, render_log, status_icon
+from utils.modelAdmin_utils import (
+    build_agent_selector_help_text,
+    render_change_links,
+    render_log,
+    status_icon,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +96,10 @@ class DigestAdminForm(forms.ModelForm):
                 Q(valid=True) | Q(pk=self.instance.summarizer_id)
             )
             self.fields["summarizer"].empty_label = _("Select a valid OpenAI agent...")
+            self.fields["summarizer"].help_text = build_agent_selector_help_text(
+                self.fields["summarizer"].help_text,
+                [OpenAIAgent],
+            )
 
     class Meta:
         model = Digest

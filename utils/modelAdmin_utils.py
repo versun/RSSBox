@@ -1,6 +1,7 @@
 import re
 
 from django.utils.html import format_html, format_html_join, mark_safe
+from django.utils.translation import gettext_lazy as _
 from django.urls import reverse
 from django.contrib.contenttypes.models import ContentType
 from core.models import (
@@ -20,6 +21,49 @@ _FILTER_AGENT_PREFIXES = {
     OpenAIAgent: "OpenAI",
     DecisionsAgent: "Decisions",
 }
+
+
+def get_agent_capabilities(model):
+    """Return localized capability labels supported by an agent model."""
+    capabilities = []
+    if model in TRANSLATOR_AGENT_MODELS:
+        capabilities.append(_("Translation"))
+    if model is OpenAIAgent:
+        capabilities.append(_("Summarization"))
+        capabilities.append(_("Digests"))
+    if model in FILTER_AGENT_MODELS:
+        capabilities.append(_("Filtering"))
+    return capabilities
+
+
+def build_agent_selector_help_text(base_help_text, models, has_valid_agent=None):
+    """Append an inline onboarding or validation-status link when no valid agent exists."""
+    if has_valid_agent is None:
+        has_valid_agent = any(
+            model.objects.filter(valid=True).exists() for model in models
+        )
+    if has_valid_agent:
+        return base_help_text
+
+    has_any_agent = any(model.objects.exists() for model in models)
+    if has_any_agent:
+        notice = format_html(
+            '{} <a href="{}">{}</a>.',
+            _("Existing matching agents are still validating or invalid."),
+            reverse("admin:agent_list"),
+            _("Check agent status"),
+        )
+    else:
+        notice = format_html(
+            '{} <a href="{}">{}</a>.',
+            _("No valid matching agent is configured yet."),
+            reverse("admin:agent_add"),
+            _("Add an agent"),
+        )
+
+    if base_help_text:
+        return format_html("{} {}", base_help_text, notice)
+    return notice
 
 
 def _agent_choices_for_models(models):

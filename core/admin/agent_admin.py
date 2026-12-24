@@ -1,6 +1,6 @@
 import logging
 from django.apps import apps
-from django.contrib import admin
+from django.contrib import admin, messages
 from django.utils.translation import gettext_lazy as _
 from django.conf import settings
 from django.db import transaction, close_old_connections
@@ -59,6 +59,16 @@ class AgentAdmin(admin.ModelAdmin):
                 obj.__class__.objects.filter(pk=agent_id).update(valid=False)
 
         transaction.on_commit(submit_validation_task)
+        self.message_user(
+            request,
+            _(
+                "Agent '%(name)s' was saved. Validation is running in the background; "
+                "it will appear in feed, filter, and digest selectors once validation succeeds."
+            )
+            % {"name": obj.name},
+            level=messages.INFO,
+            fail_silently=True,
+        )
 
     def is_valid(self, obj):
         return status_icon(obj.valid)

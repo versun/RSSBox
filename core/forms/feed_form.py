@@ -3,7 +3,11 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils.translation import gettext_lazy as _
 from core.models import Feed, OpenAIAgent
-from utils.modelAdmin_utils import get_translator_agent_choices
+from utils.modelAdmin_utils import (
+    TRANSLATOR_AGENT_MODELS,
+    build_agent_selector_help_text,
+    get_translator_agent_choices,
+)
 
 
 class FeedForm(forms.ModelForm):
@@ -56,6 +60,7 @@ class FeedForm(forms.ModelForm):
         # failed). The feed's current agents must stay selectable, or simply
         # saving the feed in that window would silently unset them.
         agent_choices = get_translator_agent_choices()
+        has_valid_translator = bool(agent_choices)
         if instance.translator_content_type_id and instance.translator_object_id:
             current = (
                 f"{instance.translator_content_type_id}:{instance.translator_object_id}"
@@ -67,12 +72,21 @@ class FeedForm(forms.ModelForm):
         self.fields["translator_option"].choices = [
             ("", _("Select a valid agent..."))
         ] + agent_choices
+        self.fields["translator_option"].help_text = build_agent_selector_help_text(
+            self.fields["translator_option"].help_text,
+            TRANSLATOR_AGENT_MODELS,
+            has_valid_agent=has_valid_translator,
+        )
 
         if "summarizer" in self.fields:
             self.fields["summarizer"].queryset = OpenAIAgent.objects.filter(
                 Q(valid=True) | Q(pk=instance.summarizer_id)
             )
             self.fields["summarizer"].empty_label = _("Select a valid OpenAI agent...")
+            self.fields["summarizer"].help_text = build_agent_selector_help_text(
+                self.fields["summarizer"].help_text,
+                [OpenAIAgent],
+            )
 
         self.fields["name"].widget.attrs.update(
             {
@@ -88,6 +102,32 @@ class FeedForm(forms.ModelForm):
 
         if instance.pk and instance.update_frequency:
             self.fields["simple_update_frequency"].initial = instance.update_frequency
+
+    def clean(self):
+        cleaned_data = super().clean()
+        translate_title = cleaned_data.get("translate_title")
+        translate_content = cleaned_data.get("translate_content")
+        translator_option = cleaned_data.get("translator_option")
+        summary = cleaned_data.get("summary")
+        summarizer = cleaned_data.get("summarizer")
+
+        if (translate_title or translate_content) and not translator_option:
+            self.add_error(
+                "translator_option",
+                _(
+                    "Select a translator agent when Translate Title or Translate Content is enabled."
+                ),
+            )
+
+        if summary and not summarizer:
+            self.add_error(
+                "summarizer",
+                _(
+                    "Select an OpenAI summarizer agent when Generate Summary is enabled."
+                ),
+            )
+
+        return cleaned_data
 
     def _process_translator(self, instance):
         if self.cleaned_data["translator_option"]:

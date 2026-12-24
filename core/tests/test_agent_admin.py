@@ -140,3 +140,32 @@ class AgentAdminTest(TestCase):
         for valid_state, expected_icon in test_cases:
             self.openai_agent.valid = valid_state
             self.assertEqual(base_admin.is_valid(self.openai_agent), expected_icon)
+
+    @patch("core.tasks.task_manager.task_manager.submit_task")
+    def test_save_agent_displays_background_validation_info_message(
+        self, mock_submit_task
+    ):
+        """Saving an agent via admin emits an info message explaining background validation."""
+        from django.contrib.auth.models import User
+        from django.contrib.messages import get_messages, INFO
+
+        user = User.objects.create_superuser("admin_msg", "msg@test.com", "password")
+        self.client.force_login(user)
+
+        response = self.client.post(
+            "/core/deeplagent/add/",
+            {
+                "name": "New DeepL Agent",
+                "api_key": "deepl-key-123",
+                "max_characters": 5000,
+            },
+            follow=True,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        msgs = list(get_messages(response.wsgi_request))
+        info_msgs = [str(m) for m in msgs if m.level == INFO]
+        self.assertTrue(
+            any("background" in m and "selectors" in m for m in info_msgs),
+            f"Expected background validation info message, got: {info_msgs}",
+        )
