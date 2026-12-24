@@ -2,7 +2,6 @@ name: dev:Docker Image CI
 
 permissions:
   contents: read
-  packages: write
 
 on:
   release:
@@ -13,6 +12,10 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
 
     steps:
     - uses: actions/checkout@v3
@@ -33,10 +36,25 @@ jobs:
         password: ${{ secrets.DOCKERHUB_TOKEN }}
         
     - name: Build and push multi-platform Docker images
+      id: push
       uses: docker/build-push-action@v5
       with:
         platforms: linux/arm64,linux/amd64
         push: true
+        provenance: mode=max
+        sbom: true
         tags: versun/rsstranslator:dev,versun/rsstranslator:${{ steps.latesttag.outputs.tag }},versun/rssbox:dev,versun/rssbox:${{ steps.latesttag.outputs.tag }}
+
+    - name: Attest build provenance (versun/rssbox)
+      uses: actions/attest-build-provenance@v2
+      with:
+        subject-name: index.docker.io/versun/rssbox
+        subject-digest: ${{ steps.push.outputs.digest }}
+
+    - name: Attest build provenance (versun/rsstranslator)
+      uses: actions/attest-build-provenance@v2
+      with:
+        subject-name: index.docker.io/versun/rsstranslator
+        subject-digest: ${{ steps.push.outputs.digest }}
 
 
