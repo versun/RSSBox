@@ -154,11 +154,11 @@ class Feed(models.Model):
     )
 
     additional_prompt = models.TextField(
-        _("Addtional Prompt"),
+        _("Additional Prompt"),
         default=None,
         blank=True,
         null=True,
-        help_text=_("Addtional Prompt for translation and summary"),
+        help_text=_("Additional Prompt for translation and summary"),
     )
     tags = models.ManyToManyField(
         "Tag", blank=True, related_name="feeds", verbose_name=_("Tags")
