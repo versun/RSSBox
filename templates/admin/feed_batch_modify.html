@@ -1,116 +1,546 @@
-{% extends 'admin/base_site.html' %}
-{% load i18n %}
+{% extends "admin/base_site.html" %}
+{% load i18n static %}
+
+{% block extrastyle %}
+{{ block.super }}
+<link rel="stylesheet" href="{% static 'admin/css/forms.css' %}">
+<style>
+    .batch-items-list {
+        max-height: 180px;
+        overflow-y: auto;
+        margin: 0;
+        padding: 10px 16px 10px 32px;
+        list-style: disc;
+    }
+    .batch-items-list li {
+        padding: 2px 0;
+        color: var(--body-fg);
+    }
+    .batch-modify-fields .form-row.batch-field-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: flex-start;
+        gap: 8px 16px;
+        padding: 12px 14px;
+        border-left: 4px solid transparent;
+        transition: background-color 0.15s ease, border-color 0.15s ease;
+    }
+    .batch-modify-fields .form-row.batch-field-row.is-modified {
+        background-color: var(--selected-row, #ffc);
+        border-left-color: var(--primary, #417690);
+    }
+    .batch-field-label {
+        flex: 0 0 180px;
+        font-weight: 600;
+        padding-top: 4px;
+        color: var(--body-fg);
+    }
+    .batch-field-controls {
+        flex: 1 1 320px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+    }
+    .batch-option-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+    }
+    .batch-radio-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        width: auto !important;
+        float: none !important;
+        padding: 0 !important;
+        font-weight: normal !important;
+        cursor: pointer;
+    }
+    .batch-mode-group {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px 16px;
+        align-items: center;
+    }
+    .batch-field-controls select,
+    .batch-field-controls input[type="number"],
+    .batch-field-controls textarea {
+        min-width: 220px;
+        max-width: 480px;
+    }
+    .batch-field-controls select[multiple] {
+        min-width: 280px;
+        min-height: 110px;
+    }
+    .batch-field-controls textarea {
+        width: 100%;
+    }
+    .batch-submit-row {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 12px;
+        flex-wrap: wrap;
+    }
+    .batch-modified-count {
+        margin-right: auto;
+        font-size: 13px;
+        color: var(--body-quiet-color, #666);
+        font-weight: 500;
+    }
+    .batch-modified-count.has-changes {
+        color: var(--body-fg);
+        font-weight: 600;
+    }
+    .batch-submit-row a.closelink {
+        float: none;
+        margin: 0;
+    }
+    .batch-submit-row input[type="submit"] {
+        float: none;
+        margin: 0;
+    }
+</style>
+{% endblock %}
+
+{% block breadcrumbs %}
+<ol class="breadcrumbs">
+    <li><a href="{% url 'admin:index' %}">{% trans "Home" %}</a></li>
+    <li><a href="{% url 'admin:core_feed_changelist' %}">{% trans "Feeds" %}</a></li>
+    <li aria-current="page">{% trans "Batch modification" %}</li>
+</ol>
+{% endblock %}
+
 {% block content %}
-<form action="{% url 'admin:core_feed_changelist' %}" method="post">
-    {% csrf_token %}
-    <p>Modify the setting for the following items?</p>
-    <ul>
-        {% for item in items %}
-        <input type="hidden" name="_selected_action" value="{{ item.pk }}" />
-        <li>{{ item }}</li>
-        {% endfor %}
-    </ul>
-    <label>{% trans "Update Frequency" %}</label><br />
-    <input type="radio" name="update_frequency" value="Keep" checked required>{% trans " Keep Original" %}<br />
-    <input type="radio" name="update_frequency" value="True" required>{% trans " Change to " %}
-    <select name="update_frequency_value">
-        {% for id,name in update_frequency_choices %}
-        <option value="{{ id }}">{{ name }}</option>
-        {% endfor %}
-    </select><br />
+<div id="content-main">
+    <form id="feed-batch-modify-form" action="{% url 'admin:core_feed_changelist' %}" method="post">
+        {% csrf_token %}
 
-    <br /><label>{% trans "Max Posts" %}</label><br />
-    <input type="radio" name="max_posts" value="Keep" checked required>{% trans " Keep Original" %}<br />
-    <input type="radio" name="max_posts" value="True" required>{% trans " Change to " %}
-    <input type="number" name="max_posts_value" value="20" min="0" required><br />
+        <fieldset class="module">
+            <h2>
+                {% blocktrans count counter=items|length %}Modify settings for {{ counter }} selected feed{% plural %}Modify settings for {{ counter }} selected feeds{% endblocktrans %}
+            </h2>
+            <ul class="batch-items-list">
+                {% for item in items %}
+                <li>
+                    {{ item }}
+                    <input type="hidden" name="_selected_action" value="{{ item.pk }}" />
+                </li>
+                {% endfor %}
+            </ul>
+        </fieldset>
 
-    <br /><label>{% trans "Target Language" %}</label><br />
-    <input type="radio" name="target_language" value="Keep" checked required>{% trans " Keep Original" %}<br />
-    <input type="radio" name="target_language" value="True" required>{% trans " Change to " %}
-    <select name="target_language_value">
-        {% for id,name in target_language_choices %}
-        <option value="{{ id }}">{{ name }}</option>
-        {% endfor %}
-    </select><br />
+        <fieldset class="module aligned batch-modify-fields">
+            <h2>{% trans "Fields to modify" %}</h2>
 
-    <br /><label>{% trans "Translation Display" %}</label><br />
-    <input type="radio" name="translation_display" value="Keep" checked required>{% trans " Keep Original" %}<br />
-    <input type="radio" name="translation_display" value="True" required>{% trans " Change to " %}
-    <select name="translation_display_value">
-        <option value="0" selected="">{% trans "Only Translation" %}</option>
-        <option value="1">{% trans "Translation | Original" %}</option>
-        <option value="2">{% trans "Original | Translation" %}</option>
-    </select><br />
+            <div class="form-row batch-field-row" data-field="update_frequency" data-auto-mode="True">
+                <div class="batch-field-label">{% trans "Update Frequency" %}</div>
+                <div class="batch-field-controls">
+                    <div class="batch-option-row">
+                        <label class="batch-radio-label">
+                            <input type="radio" name="update_frequency" value="Keep" checked required>
+                            {% trans "Keep Original" %}
+                        </label>
+                    </div>
+                    <div class="batch-option-row">
+                        <label class="batch-radio-label">
+                            <input type="radio" name="update_frequency" value="True" required>
+                            {% trans "Change to" %}
+                        </label>
+                        <select name="update_frequency_value" class="batch-value-input" aria-label="{% trans 'Update Frequency' %}">
+                            {% for id, name in update_frequency_choices %}
+                            <option value="{{ id }}">{{ name }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                </div>
+            </div>
 
-   <br /><label>{% trans "Translator" %}</label><br />
-    <input type="radio" name="translator" value="Keep" checked required>{% trans " Keep Original" %}<br />
-    <input type="radio" name="translator" value="True" required>{% trans " Change to " %}
-    <select name="translator_value">
-        {% for id,name in translator_choices %}
-        <option value="{{ id }}">{{ name }}</option>
-        {% endfor %}
-    </select><br />
+            <div class="form-row batch-field-row" data-field="max_posts" data-auto-mode="True">
+                <div class="batch-field-label">{% trans "Max Posts" %}</div>
+                <div class="batch-field-controls">
+                    <div class="batch-option-row">
+                        <label class="batch-radio-label">
+                            <input type="radio" name="max_posts" value="Keep" checked required>
+                            {% trans "Keep Original" %}
+                        </label>
+                    </div>
+                    <div class="batch-option-row">
+                        <label class="batch-radio-label">
+                            <input type="radio" name="max_posts" value="True" required>
+                            {% trans "Change to" %}
+                        </label>
+                        <input type="number" name="max_posts_value" value="20" min="0" required class="batch-value-input" aria-label="{% trans 'Max Posts' %}">
+                    </div>
+                </div>
+            </div>
 
-    <br /><label>{% trans "Summarizer" %}</label><br />
-    <input type="radio" name="summarizer" value="Keep" checked required>{% trans " Keep Original" %}<br />
-    <input type="radio" name="summarizer" value="True" required>{% trans " Change to " %}
-    <select name="summarizer_value">
-        {% for id,name in summary_engine_choices %}
-        <option value="{{ id }}">{{ name }}</option>
-        {% endfor %}
-    </select><br />
-    
-    <br/><label>{% trans "Translate Title" %}</label><br/>
-    <input type="radio" name="translate_title" value="Keep" checked required>{% trans " Keep Original" %}<br>
-    <input type="radio" name="translate_title" value="True" required>{% trans " Enable" %}<br>
-    <input type="radio" name="translate_title" value="False" required>{% trans " Disable" %}<br>
+            <div class="form-row batch-field-row" data-field="target_language" data-auto-mode="True">
+                <div class="batch-field-label">{% trans "Target Language" %}</div>
+                <div class="batch-field-controls">
+                    <div class="batch-option-row">
+                        <label class="batch-radio-label">
+                            <input type="radio" name="target_language" value="Keep" checked required>
+                            {% trans "Keep Original" %}
+                        </label>
+                    </div>
+                    <div class="batch-option-row">
+                        <label class="batch-radio-label">
+                            <input type="radio" name="target_language" value="True" required>
+                            {% trans "Change to" %}
+                        </label>
+                        <select name="target_language_value" class="batch-value-input" aria-label="{% trans 'Target Language' %}">
+                            {% for id, name in target_language_choices %}
+                            <option value="{{ id }}">{{ name }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                </div>
+            </div>
 
-    <br/><label>{% trans "Translate Content" %}</label><br/>
-    <input type="radio" name="translate_content" value="Keep" checked required>{% trans " Keep Original" %}<br>
-    <input type="radio" name="translate_content" value="True" required>{% trans " Enable" %}<br>
-    <input type="radio" name="translate_content" value="False" required>{% trans " Disable" %}<br>
+            <div class="form-row batch-field-row" data-field="translation_display" data-auto-mode="True">
+                <div class="batch-field-label">{% trans "Translation Display" %}</div>
+                <div class="batch-field-controls">
+                    <div class="batch-option-row">
+                        <label class="batch-radio-label">
+                            <input type="radio" name="translation_display" value="Keep" checked required>
+                            {% trans "Keep Original" %}
+                        </label>
+                    </div>
+                    <div class="batch-option-row">
+                        <label class="batch-radio-label">
+                            <input type="radio" name="translation_display" value="True" required>
+                            {% trans "Change to" %}
+                        </label>
+                        <select name="translation_display_value" class="batch-value-input" aria-label="{% trans 'Translation Display' %}">
+                            <option value="0" selected>{% trans "Only Translation" %}</option>
+                            <option value="1">{% trans "Translation | Original" %}</option>
+                            <option value="2">{% trans "Original | Translation" %}</option>
+                        </select>
+                    </div>
+                </div>
+            </div>
 
-    <br/><label>{% trans "Summary" %}</label><br/>
-    <input type="radio" name="summary" value="Keep" checked required>{% trans " Keep Original" %}<br>
-    <input type="radio" name="summary" value="True" required>{% trans " Enable" %}<br>
-    <input type="radio" name="summary" value="False" required>{% trans " Disable" %}<br>
+            <div class="form-row batch-field-row" data-field="translator" data-auto-mode="True">
+                <div class="batch-field-label">{% trans "Translator" %}</div>
+                <div class="batch-field-controls">
+                    <div class="batch-option-row">
+                        <label class="batch-radio-label">
+                            <input type="radio" name="translator" value="Keep" checked required>
+                            {% trans "Keep Original" %}
+                        </label>
+                    </div>
+                    <div class="batch-option-row">
+                        <label class="batch-radio-label">
+                            <input type="radio" name="translator" value="True" required>
+                            {% trans "Change to" %}
+                        </label>
+                        <select name="translator_value" class="batch-value-input" aria-label="{% trans 'Translator' %}">
+                            {% for id, name in translator_choices %}
+                            <option value="{{ id }}">{{ name }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                </div>
+            </div>
 
-    <br /><label>{% trans "Summary Detail" %}</label><br />
-    <input type="radio" name="summary_detail" value="Keep" checked required>{% trans " Keep Original" %}<br />
-    <input type="radio" name="summary_detail" value="True" required>{% trans " Change to " %}
-    <input type="number" name="summary_detail_value" value="0.0" min="0" max="1" step="0.1" required><br />
+            <div class="form-row batch-field-row" data-field="summarizer" data-auto-mode="True">
+                <div class="batch-field-label">{% trans "Summarizer" %}</div>
+                <div class="batch-field-controls">
+                    <div class="batch-option-row">
+                        <label class="batch-radio-label">
+                            <input type="radio" name="summarizer" value="Keep" checked required>
+                            {% trans "Keep Original" %}
+                        </label>
+                    </div>
+                    <div class="batch-option-row">
+                        <label class="batch-radio-label">
+                            <input type="radio" name="summarizer" value="True" required>
+                            {% trans "Change to" %}
+                        </label>
+                        <select name="summarizer_value" class="batch-value-input" aria-label="{% trans 'Summarizer' %}">
+                            {% for id, name in summary_engine_choices %}
+                            <option value="{{ id }}">{{ name }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                </div>
+            </div>
 
-    <br /><label>{% trans "Addtional Prompt" %}</label><br />
-    <input type="radio" name="additional_prompt" value="Keep" checked required>{% trans " Keep Original" %}<br />
-    <input type="radio" name="additional_prompt" value="True" required>{% trans " Change to " %}
-    <textarea name="additional_prompt_value"></textarea><br />
+            <div class="form-row batch-field-row" data-field="translate_title">
+                <div class="batch-field-label">{% trans "Translate Title" %}</div>
+                <div class="batch-field-controls">
+                    <div class="batch-mode-group">
+                        <label class="batch-radio-label">
+                            <input type="radio" name="translate_title" value="Keep" checked required>
+                            {% trans "Keep Original" %}
+                        </label>
+                        <label class="batch-radio-label">
+                            <input type="radio" name="translate_title" value="True" required>
+                            {% trans "Enable" %}
+                        </label>
+                        <label class="batch-radio-label">
+                            <input type="radio" name="translate_title" value="False" required>
+                            {% trans "Disable" %}
+                        </label>
+                    </div>
+                </div>
+            </div>
 
+            <div class="form-row batch-field-row" data-field="translate_content">
+                <div class="batch-field-label">{% trans "Translate Content" %}</div>
+                <div class="batch-field-controls">
+                    <div class="batch-mode-group">
+                        <label class="batch-radio-label">
+                            <input type="radio" name="translate_content" value="Keep" checked required>
+                            {% trans "Keep Original" %}
+                        </label>
+                        <label class="batch-radio-label">
+                            <input type="radio" name="translate_content" value="True" required>
+                            {% trans "Enable" %}
+                        </label>
+                        <label class="batch-radio-label">
+                            <input type="radio" name="translate_content" value="False" required>
+                            {% trans "Disable" %}
+                        </label>
+                    </div>
+                </div>
+            </div>
 
-    <br /><label>{% trans "Fetch Original Article" %}</label><br />
-    <input type="radio" name="fetch_article" value="Keep" checked required>{% trans " Keep Original" %}<br />
-    <input type="radio" name="fetch_article" value="True" required>{% trans " Enable" %}<br />
-    <input type="radio" name="fetch_article" value="False" required>{% trans " Disable" %}<br />
+            <div class="form-row batch-field-row" data-field="summary">
+                <div class="batch-field-label">{% trans "Summary" %}</div>
+                <div class="batch-field-controls">
+                    <div class="batch-mode-group">
+                        <label class="batch-radio-label">
+                            <input type="radio" name="summary" value="Keep" checked required>
+                            {% trans "Keep Original" %}
+                        </label>
+                        <label class="batch-radio-label">
+                            <input type="radio" name="summary" value="True" required>
+                            {% trans "Enable" %}
+                        </label>
+                        <label class="batch-radio-label">
+                            <input type="radio" name="summary" value="False" required>
+                            {% trans "Disable" %}
+                        </label>
+                    </div>
+                </div>
+            </div>
 
-    <br /><label>{% trans "tags" %}</label><br />
-    <input type="radio" name="tags" value="Keep" checked required>{% trans " Keep Original" %}<br />
-    <input type="radio" name="tags" value="True" required>{% trans " Change to " %}
-    <select name="tags_value" multiple>
-        {% for id,name in tags_choices %}
-        <option value="{{ id }}">{{ name }}</option>
-        {% endfor %}
-    </select><br />
+            <div class="form-row batch-field-row" data-field="summary_detail" data-auto-mode="True">
+                <div class="batch-field-label">{% trans "Summary Detail" %}</div>
+                <div class="batch-field-controls">
+                    <div class="batch-option-row">
+                        <label class="batch-radio-label">
+                            <input type="radio" name="summary_detail" value="Keep" checked required>
+                            {% trans "Keep Original" %}
+                        </label>
+                    </div>
+                    <div class="batch-option-row">
+                        <label class="batch-radio-label">
+                            <input type="radio" name="summary_detail" value="True" required>
+                            {% trans "Change to" %}
+                        </label>
+                        <input type="number" name="summary_detail_value" value="0.0" min="0" max="1" step="0.1" required class="batch-value-input" aria-label="{% trans 'Summary Detail' %}">
+                    </div>
+                </div>
+            </div>
 
-    <br /><label>{% trans "filter" %}</label><br />
-    <input type="radio" name="filter" value="Keep" checked required>{% trans " Keep Original" %}<br />
-    <input type="radio" name="filter" value="True" required>{% trans " Change to " %}
-    <select name="filter_value" multiple>
-        {% for id,name in filter_choices %}
-        <option value="{{ id }}">{{ name }}</option>
-        {% endfor %}
-    </select><br />
+            <div class="form-row batch-field-row" data-field="additional_prompt" data-auto-mode="True">
+                <div class="batch-field-label">{% trans "Additional Prompt" %}</div>
+                <div class="batch-field-controls">
+                    <div class="batch-option-row">
+                        <label class="batch-radio-label">
+                            <input type="radio" name="additional_prompt" value="Keep" checked required>
+                            {% trans "Keep Original" %}
+                        </label>
+                    </div>
+                    <div class="batch-option-row">
+                        <label class="batch-radio-label">
+                            <input type="radio" name="additional_prompt" value="True" required>
+                            {% trans "Change to" %}
+                        </label>
+                    </div>
+                    <textarea name="additional_prompt_value" rows="3" class="batch-value-input" aria-label="{% trans 'Additional Prompt' %}"></textarea>
+                </div>
+            </div>
 
-    <br/>
-    <input type="hidden" name="action" value="feed_batch_modify" />
-    <input type="submit" name="apply" value="Confirm" />
-</form>
+            <div class="form-row batch-field-row" data-field="fetch_article">
+                <div class="batch-field-label">{% trans "Fetch Original Article" %}</div>
+                <div class="batch-field-controls">
+                    <div class="batch-mode-group">
+                        <label class="batch-radio-label">
+                            <input type="radio" name="fetch_article" value="Keep" checked required>
+                            {% trans "Keep Original" %}
+                        </label>
+                        <label class="batch-radio-label">
+                            <input type="radio" name="fetch_article" value="True" required>
+                            {% trans "Enable" %}
+                        </label>
+                        <label class="batch-radio-label">
+                            <input type="radio" name="fetch_article" value="False" required>
+                            {% trans "Disable" %}
+                        </label>
+                    </div>
+                </div>
+            </div>
+
+            <div class="form-row batch-field-row" data-field="tags" data-auto-mode="Replace">
+                <div class="batch-field-label">{% trans "Tags" %}</div>
+                <div class="batch-field-controls">
+                    <div class="batch-mode-group">
+                        <label class="batch-radio-label">
+                            <input type="radio" name="tags" value="Keep" checked required>
+                            {% trans "Keep Original" %}
+                        </label>
+                        <label class="batch-radio-label">
+                            <input type="radio" name="tags" value="Replace" required>
+                            {% trans "Replace with selected" %}
+                        </label>
+                        <label class="batch-radio-label">
+                            <input type="radio" name="tags" value="Add" required>
+                            {% trans "Add selected" %}
+                        </label>
+                        <label class="batch-radio-label">
+                            <input type="radio" name="tags" value="Remove" required>
+                            {% trans "Remove selected" %}
+                        </label>
+                        <label class="batch-radio-label">
+                            <input type="radio" name="tags" value="Clear" required>
+                            {% trans "Clear all" %}
+                        </label>
+                    </div>
+                    <select name="tags_value" multiple size="5" class="batch-value-input" aria-label="{% trans 'Tags' %}">
+                        {% for id, name in tags_choices %}
+                        <option value="{{ id }}">{{ name }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+            </div>
+
+            <div class="form-row batch-field-row" data-field="filter" data-auto-mode="Replace">
+                <div class="batch-field-label">{% trans "Filters" %}</div>
+                <div class="batch-field-controls">
+                    <div class="batch-mode-group">
+                        <label class="batch-radio-label">
+                            <input type="radio" name="filter" value="Keep" checked required>
+                            {% trans "Keep Original" %}
+                        </label>
+                        <label class="batch-radio-label">
+                            <input type="radio" name="filter" value="Replace" required>
+                            {% trans "Replace with selected" %}
+                        </label>
+                        <label class="batch-radio-label">
+                            <input type="radio" name="filter" value="Add" required>
+                            {% trans "Add selected" %}
+                        </label>
+                        <label class="batch-radio-label">
+                            <input type="radio" name="filter" value="Remove" required>
+                            {% trans "Remove selected" %}
+                        </label>
+                        <label class="batch-radio-label">
+                            <input type="radio" name="filter" value="Clear" required>
+                            {% trans "Clear all" %}
+                        </label>
+                    </div>
+                    <select name="filter_value" multiple size="5" class="batch-value-input" aria-label="{% trans 'Filters' %}">
+                        {% for id, name in filter_choices %}
+                        <option value="{{ id }}">{{ name }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+            </div>
+        </fieldset>
+
+        <div class="submit-row batch-submit-row">
+            <span
+                id="batch-modified-count"
+                class="batch-modified-count"
+                hidden
+                data-zero-label="{% trans '0 fields modified' %}"
+                data-one-label="{% trans '1 field modified' %}"
+                data-many-label="{% trans '%(count)s fields modified' %}"
+            ></span>
+            <input type="hidden" name="action" value="feed_batch_modify" />
+            <a href="{% url 'admin:core_feed_changelist' %}" class="closelink">{% trans "Cancel" %}</a>
+            <input type="submit" name="apply" value="{% trans 'Confirm' %}" class="default" />
+        </div>
+    </form>
+</div>
+
+<script>
+(function () {
+    const form = document.getElementById("feed-batch-modify-form");
+    if (!form) {
+        return;
+    }
+
+    const rows = Array.from(form.querySelectorAll(".batch-field-row"));
+    const countEl = document.getElementById("batch-modified-count");
+
+    function updateState() {
+        let modifiedCount = 0;
+        for (const row of rows) {
+            const checked = row.querySelector('input[type="radio"]:checked');
+            const isModified = Boolean(checked && checked.value !== "Keep");
+            row.classList.toggle("is-modified", isModified);
+            if (isModified) {
+                modifiedCount += 1;
+            }
+        }
+        if (countEl) {
+            let label;
+            if (modifiedCount === 0) {
+                label = countEl.dataset.zeroLabel;
+            } else if (modifiedCount === 1) {
+                label = countEl.dataset.oneLabel;
+            } else {
+                label = countEl.dataset.manyLabel.replace("%(count)s", String(modifiedCount));
+            }
+            countEl.textContent = label;
+            countEl.hidden = false;
+            countEl.classList.toggle("has-changes", modifiedCount > 0);
+        }
+    }
+
+    function autoSelectChangeRadio(row) {
+        const autoMode = row.dataset.autoMode;
+        if (!autoMode) {
+            return;
+        }
+        const checked = row.querySelector('input[type="radio"]:checked');
+        // For multi-mode rows (tags/filter), preserve Add/Remove if already chosen.
+        if (autoMode === "Replace" && checked && checked.value !== "Keep" && checked.value !== "Clear") {
+            return;
+        }
+        const targetRadio = row.querySelector(`input[type="radio"][value="${autoMode}"]`);
+        if (targetRadio && !targetRadio.checked) {
+            targetRadio.checked = true;
+        }
+    }
+
+    for (const row of rows) {
+        const radios = row.querySelectorAll('input[type="radio"]');
+        for (const radio of radios) {
+            radio.addEventListener("change", updateState);
+        }
+        const inputs = row.querySelectorAll(".batch-value-input");
+        for (const input of inputs) {
+            const handler = function () {
+                if (input.multiple && input.selectedOptions.length === 0) {
+                    updateState();
+                    return;
+                }
+                autoSelectChangeRadio(row);
+                updateState();
+            };
+            input.addEventListener("input", handler);
+            input.addEventListener("change", handler);
+        }
+    }
+
+    updateState();
+})();
+</script>
 {% endblock %}

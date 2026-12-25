@@ -8,7 +8,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.shortcuts import render, redirect
 from django.http import HttpResponse
 from django.db import IntegrityError, transaction
-from django.utils.translation import gettext_lazy as _
+from django.utils.translation import gettext_lazy as _, ngettext
 from django.conf import settings
 from lxml import etree
 from utils.modelAdmin_utils import (
@@ -37,6 +37,11 @@ def _bump_feed_and_tag_caches(feed) -> None:
     bump_cache_version("rss", feed.pk)
     for tag_pk in feed.tags.values_list("pk", flat=True):
         bump_cache_version("tag", tag_pk)
+
+
+def _notify_user(modeladmin, request, message, level=messages.INFO) -> None:
+    if modeladmin is not None and request is not None:
+        modeladmin.message_user(request, message, level=level, fail_silently=True)
 
 
 @admin.action(description=_("Clean translated content"), permissions=["change"])
@@ -235,6 +240,17 @@ def feed_force_update(modeladmin, request, queryset):
     task_manager.submit_task(
         f"force_update_feeds_{time.time_ns()}", update_multiple_feeds, feeds
     )
+    _notify_user(
+        modeladmin,
+        request,
+        ngettext(
+            "Queued %(count)d feed for update.",
+            "Queued %(count)d feeds for update.",
+            len(feeds),
+        )
+        % {"count": len(feeds)},
+        messages.SUCCESS,
+    )
 
 
 @admin.action(description=_("Recombine related feeds."), permissions=["change"])
@@ -268,6 +284,17 @@ def tag_force_update(modeladmin, request, queryset):
             "t",
             "json",
         )
+    _notify_user(
+        modeladmin,
+        request,
+        ngettext(
+            "Queued %(count)d tag for update.",
+            "Queued %(count)d tags for update.",
+            len(tags),
+        )
+        % {"count": len(tags)},
+        messages.SUCCESS,
+    )
 
 
 _UPDATE_FREQUENCY_CHOICES = (
@@ -323,16 +350,37 @@ _BATCH_SIMPLE_FIELDS = {
 }
 
 
+_M2M_MODE_ALIASES = {
+    "Keep": "Keep",
+    "Replace": "Replace",
+    "True": "Replace",
+    "Change": "Replace",
+    "Add": "Add",
+    "Remove": "Remove",
+    "Clear": "Clear",
+}
+
+
+def _parse_m2m_mode(post_data, field_name: str) -> str:
+    raw_mode = post_data.get(field_name, "Keep")
+    mode = _M2M_MODE_ALIASES.get(raw_mode)
+    if mode is None:
+        raise ValueError(f"Invalid {field_name} mode: {raw_mode}")
+    return mode
+
+
 def _apply_feed_batch_modify(post_data, queryset):
     def wants(field):
         return post_data.get(field, "Keep") != "Keep"
 
     update_fields = {}
+    changed_field_count = 0
     for field, (value_field, parse) in _BATCH_SIMPLE_FIELDS.items():
         value = post_data.get(value_field)
         # An empty additional prompt is how the prompt gets cleared.
         if wants(field) and (value or field == "additional_prompt"):
             update_fields[field] = parse(value or "")
+            changed_field_count += 1
 
     if wants("translator") and post_data.get("translator_value"):
         content_type_id, object_id = map(int, post_data["translator_value"].split(":"))
@@ -349,18 +397,31 @@ def _apply_feed_batch_modify(post_data, queryset):
             raise ValueError("Selected translator agent does not exist.")
         update_fields["translator_content_type_id"] = content_type_id
         update_fields["translator_object_id"] = object_id
+        changed_field_count += 1
 
     if wants("summarizer") and post_data.get("summarizer_value"):
         update_fields["summarizer_id"] = int(post_data["summarizer_value"])
+        changed_field_count += 1
 
+    tags_mode = _parse_m2m_mode(post_data, "tags")
     tag_ids = (
-        [int(pk) for pk in post_data.getlist("tags_value")] if wants("tags") else []
-    )
-    filter_ids = (
-        [int(pk) for pk in post_data.getlist("filter_value")]
-        if wants("filter")
+        [int(pk) for pk in post_data.getlist("tags_value")]
+        if tags_mode in ("Replace", "Add", "Remove")
         else []
     )
+    apply_tags = tags_mode == "Clear" or bool(tag_ids)
+    if apply_tags:
+        changed_field_count += 1
+
+    filter_mode = _parse_m2m_mode(post_data, "filter")
+    filter_ids = (
+        [int(pk) for pk in post_data.getlist("filter_value")]
+        if filter_mode in ("Replace", "Add", "Remove")
+        else []
+    )
+    apply_filters = filter_mode == "Clear" or bool(filter_ids)
+    if apply_filters:
+        changed_field_count += 1
 
     # Materialize selected feed PKs up front: the changelist queryset may be
     # filtered on a column or M2M being modified (e.g. tags or translate_title),
@@ -368,25 +429,45 @@ def _apply_feed_batch_modify(post_data, queryset):
     # later updates and cache invalidation.
     feed_ids = list(queryset.values_list("pk", flat=True))
     if not feed_ids:
-        return []
+        return [], 0, 0
     target_qs = Feed.objects.filter(pk__in=feed_ids)
     feeds = list(target_qs)
 
     bump_targets: list[tuple[str, int]] = []
 
-    if tag_ids:
+    if apply_tags:
         for feed in feeds:
-            # The feeds leaving a tag change that tag's merged feed too —
-            # bump old and new tags.
-            affected_tag_pks = set(feed.tags.values_list("pk", flat=True)) | set(
-                tag_ids
-            )
-            feed.tags.set(tag_ids)
-            bump_targets.extend(("tag", tag_pk) for tag_pk in affected_tag_pks)
+            if tags_mode == "Replace":
+                # The feeds leaving a tag change that tag's merged feed too —
+                # bump old and new tags.
+                affected_tag_pks = set(feed.tags.values_list("pk", flat=True)) | set(
+                    tag_ids
+                )
+                feed.tags.set(tag_ids)
+                bump_targets.extend(("tag", tag_pk) for tag_pk in affected_tag_pks)
+            elif tags_mode == "Add":
+                feed.tags.add(*tag_ids)
+                bump_targets.extend(("tag", tag_pk) for tag_pk in tag_ids)
+            elif tags_mode == "Remove":
+                existing_tag_pks = set(feed.tags.values_list("pk", flat=True))
+                removed_tag_pks = existing_tag_pks & set(tag_ids)
+                feed.tags.remove(*tag_ids)
+                bump_targets.extend(("tag", tag_pk) for tag_pk in removed_tag_pks)
+            elif tags_mode == "Clear":
+                old_tag_pks = set(feed.tags.values_list("pk", flat=True))
+                feed.tags.clear()
+                bump_targets.extend(("tag", tag_pk) for tag_pk in old_tag_pks)
 
-    if filter_ids:
+    if apply_filters:
         for feed in feeds:
-            feed.filters.set(filter_ids)
+            if filter_mode == "Replace":
+                feed.filters.set(filter_ids)
+            elif filter_mode == "Add":
+                feed.filters.add(*filter_ids)
+            elif filter_mode == "Remove":
+                feed.filters.remove(*filter_ids)
+            elif filter_mode == "Clear":
+                feed.filters.clear()
             bump_targets.append(("rss", feed.pk))
             bump_targets.extend(
                 ("tag", tag_pk)
@@ -406,7 +487,7 @@ def _apply_feed_batch_modify(post_data, queryset):
                 ("tag", tag_pk) for tag_pk in feed.tags.values_list("pk", flat=True)
             )
 
-    return list(dict.fromkeys(bump_targets))
+    return list(dict.fromkeys(bump_targets)), len(feeds), changed_field_count
 
 
 @admin.action(description=_("Batch modification"), permissions=["change"])
@@ -418,9 +499,12 @@ def feed_batch_modify(modeladmin, request, queryset):
             # requested changes applied, and cache versions only bump
             # after the transaction commits cleanly.
             with transaction.atomic():
-                bump_targets = _apply_feed_batch_modify(request.POST, queryset)
+                bump_targets, feed_count, changed_field_count = (
+                    _apply_feed_batch_modify(request.POST, queryset)
+                )
         except (ValueError, IntegrityError) as e:
-            modeladmin.message_user(
+            _notify_user(
+                modeladmin,
                 request,
                 _("Batch modification failed, nothing was changed: %(error)s")
                 % {"error": e},
@@ -429,6 +513,27 @@ def feed_batch_modify(modeladmin, request, queryset):
         else:
             for scope, key in bump_targets:
                 bump_cache_version(scope, key)
+            if changed_field_count == 0 or feed_count == 0:
+                _notify_user(
+                    modeladmin,
+                    request,
+                    _("No fields were modified."),
+                    messages.INFO,
+                )
+            else:
+                fields_label = ngettext(
+                    "%(count)d field", "%(count)d fields", changed_field_count
+                ) % {"count": changed_field_count}
+                feeds_label = ngettext(
+                    "%(count)d feed", "%(count)d feeds", feed_count
+                ) % {"count": feed_count}
+                _notify_user(
+                    modeladmin,
+                    request,
+                    _("Successfully updated %(fields)s for %(feeds)s.")
+                    % {"fields": fields_label, "feeds": feeds_label},
+                    messages.SUCCESS,
+                )
         return redirect(request.get_full_path())
 
     translator_choices = get_translator_agent_choices()
@@ -443,6 +548,7 @@ def feed_batch_modify(modeladmin, request, queryset):
         "admin/feed_batch_modify.html",
         context={
             **core_admin_site.each_context(request),
+            "title": _("Batch modification"),
             "items": queryset,
             "translator_choices": translator_choices,
             "target_language_choices": settings.TRANSLATION_LANGUAGES,

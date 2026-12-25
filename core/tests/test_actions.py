@@ -1,8 +1,10 @@
 from django.test import TestCase
 from django.test.client import RequestFactory
 from django.contrib.admin import ModelAdmin
+from django.contrib import messages
 from django.contrib.contenttypes.models import ContentType
 from django.contrib.messages.storage.fallback import FallbackStorage
+from django.urls import reverse
 from lxml import etree
 import uuid
 
@@ -709,3 +711,254 @@ class ActionsTestCase(TestCase):
         self.assertIsNone(self.feed.translator_content_type_id)
         self.assertIsNone(self.feed.translator_object_id)
         self.assertEqual(len(list(request2._messages)), 1)
+
+    @patch("core.actions.task_manager.submit_task")
+    def test_feed_force_update_messages_user_with_queued_count(self, mock_submit_task):
+        """feed_force_update confirms the number of queued feeds via message_user."""
+        request = self._get_request_with_messages()
+        feed_force_update(
+            self.modeladmin, request, Feed.objects.filter(id=self.feed.id)
+        )
+        msgs = list(request._messages)
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0].level, messages.SUCCESS)
+        self.assertIn("1 feed", str(msgs[0]))
+
+        feed2 = Feed.objects.create(
+            name="Feed 2", feed_url="https://example.com/rss2.xml"
+        )
+        request2 = self._get_request_with_messages()
+        feed_force_update(
+            self.modeladmin,
+            request2,
+            Feed.objects.filter(id__in=[self.feed.id, feed2.id]),
+        )
+        msgs2 = list(request2._messages)
+        self.assertEqual(len(msgs2), 1)
+        self.assertEqual(msgs2[0].level, messages.SUCCESS)
+        self.assertIn("2 feeds", str(msgs2[0]))
+
+    @patch("core.actions.task_manager.submit_task")
+    def test_tag_force_update_messages_user_with_queued_count(self, mock_submit_task):
+        """tag_force_update confirms the number of queued tags via message_user."""
+        tag1 = Tag.objects.create(name="Tag One")
+        tag2 = Tag.objects.create(name="Tag Two")
+
+        request = self._get_request_with_messages()
+        tag_force_update(self.modeladmin, request, Tag.objects.filter(id=tag1.id))
+        msgs = list(request._messages)
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0].level, messages.SUCCESS)
+        self.assertIn("1 tag", str(msgs[0]))
+
+        request2 = self._get_request_with_messages()
+        tag_force_update(
+            self.modeladmin, request2, Tag.objects.filter(id__in=[tag1.id, tag2.id])
+        )
+        msgs2 = list(request2._messages)
+        self.assertEqual(len(msgs2), 1)
+        self.assertEqual(msgs2[0].level, messages.SUCCESS)
+        self.assertIn("2 tags", str(msgs2[0]))
+
+    def test_feed_batch_modify_messages_success_and_noop(self):
+        """feed_batch_modify emits SUCCESS with counts on change and INFO on no-op."""
+        # Zero-change submission -> INFO banner
+        request_noop = self._get_request_with_messages(
+            "POST", {"apply": "Confirm", "translate_title": "Keep"}
+        )
+        feed_batch_modify(
+            self.modeladmin, request_noop, Feed.objects.filter(id=self.feed.id)
+        )
+        noop_msgs = list(request_noop._messages)
+        self.assertEqual(len(noop_msgs), 1)
+        self.assertEqual(noop_msgs[0].level, messages.INFO)
+        self.assertIn("No fields", str(noop_msgs[0]))
+
+        # Multi-feed, multi-field submission (translator counts as 1 field) -> SUCCESS
+        feed2 = Feed.objects.create(
+            name="Feed 2", feed_url="https://example.com/rss-msg.xml"
+        )
+        agent = OpenAIAgent.objects.create(
+            name=f"Msg Agent {uuid.uuid4()}", api_key="k", valid=True
+        )
+        openai_ct = ContentType.objects.get_for_model(OpenAIAgent)
+        request_ok = self._get_request_with_messages(
+            "POST",
+            {
+                "apply": "Confirm",
+                "update_frequency": "True",
+                "update_frequency_value": "60",
+                "translator": "True",
+                "translator_value": f"{openai_ct.id}:{agent.id}",
+                "translate_title": "True",
+            },
+        )
+        feed_batch_modify(
+            self.modeladmin,
+            request_ok,
+            Feed.objects.filter(id__in=[self.feed.id, feed2.id]),
+        )
+        ok_msgs = list(request_ok._messages)
+        self.assertEqual(len(ok_msgs), 1)
+        self.assertEqual(ok_msgs[0].level, messages.SUCCESS)
+        self.assertIn("3 fields", str(ok_msgs[0]))
+        self.assertIn("2 feeds", str(ok_msgs[0]))
+
+    def test_feed_batch_modify_tags_modes_and_cache_invalidation(self):
+        """tags supports Replace, Add, Remove, and Clear modes with cache invalidation."""
+        t1 = Tag.objects.create(name="T1")
+        t2 = Tag.objects.create(name="T2")
+        t3 = Tag.objects.create(name="T3")
+        self.feed.tags.add(t1)
+        qs = Feed.objects.filter(id=self.feed.id)
+
+        # Add mode: preserves t1, adds t2
+        req_add = self._get_request_with_messages(
+            "POST", {"apply": "Confirm", "tags": "Add", "tags_value": [str(t2.pk)]}
+        )
+        with patch("core.actions.bump_cache_version") as bump:
+            feed_batch_modify(self.modeladmin, req_add, qs)
+        self.assertEqual(set(self.feed.tags.values_list("pk", flat=True)), {t1.pk, t2.pk})
+        bumped = {c.args for c in bump.call_args_list}
+        self.assertEqual(bumped, {("tag", t2.pk)})
+        self.assertEqual(list(req_add._messages)[0].level, messages.SUCCESS)
+
+        # Remove mode: removes t1, keeps t2 (and ignores t3 which isn't attached)
+        req_remove = self._get_request_with_messages(
+            "POST",
+            {
+                "apply": "Confirm",
+                "tags": "Remove",
+                "tags_value": [str(t1.pk), str(t3.pk)],
+            },
+        )
+        with patch("core.actions.bump_cache_version") as bump:
+            feed_batch_modify(self.modeladmin, req_remove, qs)
+        self.assertEqual(set(self.feed.tags.values_list("pk", flat=True)), {t2.pk})
+        bumped = {c.args for c in bump.call_args_list}
+        self.assertEqual(bumped, {("tag", t1.pk)})
+
+        # Replace mode: replaces t2 with t3, bumps both t2 and t3
+        req_replace = self._get_request_with_messages(
+            "POST", {"apply": "Confirm", "tags": "Replace", "tags_value": [str(t3.pk)]}
+        )
+        with patch("core.actions.bump_cache_version") as bump:
+            feed_batch_modify(self.modeladmin, req_replace, qs)
+        self.assertEqual(set(self.feed.tags.values_list("pk", flat=True)), {t3.pk})
+        bumped = {c.args for c in bump.call_args_list}
+        self.assertEqual(bumped, {("tag", t2.pk), ("tag", t3.pk)})
+
+        # Clear mode: removes all tags and ignores stray tags_value
+        req_clear = self._get_request_with_messages(
+            "POST",
+            {"apply": "Confirm", "tags": "Clear", "tags_value": ["not-an-int"]},
+        )
+        with patch("core.actions.bump_cache_version") as bump:
+            feed_batch_modify(self.modeladmin, req_clear, qs)
+        self.assertEqual(self.feed.tags.count(), 0)
+        bumped = {c.args for c in bump.call_args_list}
+        self.assertEqual(bumped, {("tag", t3.pk)})
+        self.assertEqual(list(req_clear._messages)[0].level, messages.SUCCESS)
+
+        # Invalid mode rolls back atomically
+        req_bad = self._get_request_with_messages(
+            "POST",
+            {"apply": "Confirm", "translate_title": "True", "tags": "UnknownMode"},
+        )
+        with patch("core.actions.bump_cache_version") as bump:
+            feed_batch_modify(self.modeladmin, req_bad, qs)
+        self.feed.refresh_from_db()
+        self.assertFalse(self.feed.translate_title)
+        bump.assert_not_called()
+        self.assertEqual(list(req_bad._messages)[0].level, messages.ERROR)
+
+    def test_feed_batch_modify_filter_modes_and_cache_invalidation(self):
+        """filter supports Replace, Add, Remove, and Clear modes with cache invalidation."""
+        f1 = Filter.objects.create(name="F1")
+        f2 = Filter.objects.create(name="F2")
+        f3 = Filter.objects.create(name="F3")
+        opt_in_tag = Tag.objects.create(name="OptIn", apply_feed_filters=True)
+        opt_out_tag = Tag.objects.create(name="OptOut", apply_feed_filters=False)
+        self.feed.tags.add(opt_in_tag, opt_out_tag)
+        self.feed.filters.add(f1)
+        qs = Feed.objects.filter(id=self.feed.id)
+        expected_bumps = {("rss", self.feed.pk), ("tag", opt_in_tag.pk)}
+
+        # Add mode
+        req_add = self._get_request_with_messages(
+            "POST", {"apply": "Confirm", "filter": "Add", "filter_value": [str(f2.pk)]}
+        )
+        with patch("core.actions.bump_cache_version") as bump:
+            feed_batch_modify(self.modeladmin, req_add, qs)
+        self.assertEqual(
+            set(self.feed.filters.values_list("pk", flat=True)), {f1.pk, f2.pk}
+        )
+        self.assertEqual({c.args for c in bump.call_args_list}, expected_bumps)
+
+        # Remove mode
+        req_remove = self._get_request_with_messages(
+            "POST",
+            {"apply": "Confirm", "filter": "Remove", "filter_value": [str(f1.pk)]},
+        )
+        with patch("core.actions.bump_cache_version") as bump:
+            feed_batch_modify(self.modeladmin, req_remove, qs)
+        self.assertEqual(
+            set(self.feed.filters.values_list("pk", flat=True)), {f2.pk}
+        )
+        self.assertEqual({c.args for c in bump.call_args_list}, expected_bumps)
+
+        # Replace mode
+        req_replace = self._get_request_with_messages(
+            "POST",
+            {"apply": "Confirm", "filter": "Replace", "filter_value": [str(f3.pk)]},
+        )
+        with patch("core.actions.bump_cache_version") as bump:
+            feed_batch_modify(self.modeladmin, req_replace, qs)
+        self.assertEqual(
+            set(self.feed.filters.values_list("pk", flat=True)), {f3.pk}
+        )
+        self.assertEqual({c.args for c in bump.call_args_list}, expected_bumps)
+
+        # Clear mode
+        req_clear = self._get_request_with_messages(
+            "POST",
+            {"apply": "Confirm", "filter": "Clear", "filter_value": ["not-an-int"]},
+        )
+        with patch("core.actions.bump_cache_version") as bump:
+            feed_batch_modify(self.modeladmin, req_clear, qs)
+        self.assertEqual(self.feed.filters.count(), 0)
+        self.assertEqual({c.args for c in bump.call_args_list}, expected_bumps)
+        self.assertEqual(list(req_clear._messages)[0].level, messages.SUCCESS)
+
+    @patch("core.actions.get_translator_agent_choices", return_value=[])
+    @patch("core.actions.core_admin_site.each_context", return_value={})
+    def test_feed_batch_modify_template_layout_and_controls(
+        self, mock_context, mock_all_agents
+    ):
+        """Rendered batch modify template includes breadcrumbs, Cancel, fixed labels, modes, and JS."""
+        Tag.objects.create(name="Tag A")
+        Filter.objects.create(name="Filter A")
+        request = self._get_request_with_messages("GET")
+        response = feed_batch_modify(
+            self.modeladmin, request, Feed.objects.filter(id=self.feed.id)
+        )
+        html = response.content.decode("utf-8")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('class="breadcrumbs"', html)
+        changelist_url = reverse("admin:core_feed_changelist")
+        self.assertIn(f'href="{changelist_url}"', html)
+        self.assertIn("Cancel", html)
+        self.assertIn("Confirm", html)
+        self.assertIn("Additional Prompt", html)
+        self.assertNotIn("Addtional Prompt", html)
+        self.assertIn(">Tags<", html)
+        self.assertIn(">Filters<", html)
+        for mode in ("Keep", "Replace", "Add", "Remove", "Clear"):
+            self.assertIn(f'name="tags" value="{mode}"', html)
+            self.assertIn(f'name="filter" value="{mode}"', html)
+        self.assertIn('id="batch-modified-count"', html)
+        self.assertIn("autoSelectChangeRadio", html)
+        self.assertNotIn("<br />", html)
+        self.assertNotIn("<br/>", html)
+        self.assertNotIn("<br>", html)
