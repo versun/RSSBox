@@ -63,7 +63,7 @@ class AgentAdmin(admin.ModelAdmin):
             request,
             _(
                 "Agent '%(name)s' was saved. Validation is running in the background; "
-                "it will appear in feed, filter, and digest selectors once validation succeeds."
+                "it will appear in the selectors for its supported capabilities once validation succeeds."
             )
             % {"name": obj.name},
             level=messages.INFO,

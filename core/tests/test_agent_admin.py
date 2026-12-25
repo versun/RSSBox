@@ -169,3 +169,16 @@ class AgentAdminTest(TestCase):
             any("background" in m and "selectors" in m for m in info_msgs),
             f"Expected background validation info message, got: {info_msgs}",
         )
+        # The hint must not over-promise where the agent will appear: a DeepL
+        # agent only ever shows up in translator/feed selectors, never in
+        # filter or digest selectors.
+        for m in info_msgs:
+            self.assertNotIn(
+                "feed, filter, and digest",
+                m,
+                "Message must not claim the agent appears in all selectors",
+            )
+        self.assertTrue(
+            any("supported capabilities" in m for m in info_msgs),
+            f"Expected capability-generic wording, got: {info_msgs}",
+        )
