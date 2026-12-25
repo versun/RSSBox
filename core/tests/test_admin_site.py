@@ -127,3 +127,43 @@ class AgentViewsTestCase(TestCase):
             response = agent_add(request)
             self.assertEqual(response.status_code, 302)
             self.assertEqual(response.url, "/")
+
+    def test_agent_list_empty_state_shows_breadcrumbs_toolbar_and_cta(self):
+        """Opening /agent/list with zero agents shows breadcrumbs, Add Agent toolbar button, and empty-state CTA."""
+        self.client.force_login(self.user)
+        response = self.client.get("/agent/list")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'class="breadcrumbs"')
+        self.assertContains(response, 'class="object-tools"')
+        self.assertContains(response, 'href="/agent/add"')
+        self.assertContains(response, "Add Agent")
+        self.assertContains(response, "No agents configured yet")
+
+    def test_agent_list_shows_capabilities_column(self):
+        """Populated /agent/list shows capabilities for each agent."""
+        OpenAIAgent.objects.create(name="OpenAI Main", api_key="test-key")
+        DeepLAgent.objects.create(name="DeepL Main", api_key="test-key")
+        self.client.force_login(self.user)
+
+        response = self.client.get("/agent/list")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Capabilities")
+        self.assertContains(response, "Translation, Summarization, Digests, Filtering")
+        self.assertContains(response, "<td>Translation</td>", html=True)
+
+    def test_agent_add_displays_provider_capabilities_and_cancel_link(self):
+        """Opening /agent/add shows capabilities for every listed provider and a Cancel link to /agent/list."""
+        self.client.force_login(self.user)
+        response = self.client.get("/agent/add")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'class="breadcrumbs"')
+        self.assertContains(response, 'href="/agent/list"')
+        self.assertContains(response, "Cancel")
+        self.assertContains(response, "Translation, Summarization, Digests, Filtering")
+        self.assertContains(response, "Filtering")
+        self.assertContains(response, "Translation")
+        for choice in response.context["agent_choices"]:
+            self.assertTrue(choice["capabilities"])

@@ -97,6 +97,100 @@ class FeedFormTest(TestCase):
         assert saved_feed.translator_content_type_id == self.ct.id
         assert saved_feed.summarizer_id == self.agent.id
 
+    def test_help_text_links_when_zero_agents_exist(self):
+        OpenAIAgent.objects.all().delete()
+        form = FeedForm()
+
+        self.assertIn('href="/agent/add"', str(form.fields["translator_option"].help_text))
+        self.assertIn('href="/agent/add"', str(form.fields["summarizer"].help_text))
+
+    def test_help_text_links_when_agents_are_pending_or_invalid(self):
+        OpenAIAgent.objects.filter(pk=self.agent.pk).update(valid=None)
+        form = FeedForm()
+
+        self.assertIn('href="/agent/list"', str(form.fields["translator_option"].help_text))
+        self.assertIn('href="/agent/list"', str(form.fields["summarizer"].help_text))
+
+        OpenAIAgent.objects.filter(pk=self.agent.pk).update(valid=False)
+        form = FeedForm()
+
+        self.assertIn('href="/agent/list"', str(form.fields["translator_option"].help_text))
+        self.assertIn('href="/agent/list"', str(form.fields["summarizer"].help_text))
+
+    def test_help_text_omits_setup_link_when_valid_agent_exists(self):
+        form = FeedForm()
+
+        self.assertNotIn("/agent/add", str(form.fields["translator_option"].help_text))
+        self.assertNotIn("/agent/list", str(form.fields["translator_option"].help_text))
+        self.assertNotIn("/agent/add", str(form.fields["summarizer"].help_text))
+        self.assertNotIn("/agent/list", str(form.fields["summarizer"].help_text))
+
+    def test_clean_requires_agents_for_enabled_ai_options(self):
+        base_data = {
+            "update_frequency": 60,
+            "max_posts": 20,
+            "translation_display": 0,
+            "total_tokens": 0,
+            "total_characters": 0,
+            "feed_url": "https://example.com/feed.xml",
+            "simple_update_frequency": 60,
+            "target_language": "English",
+            "translator_option": "",
+            "summarizer": "",
+        }
+
+        # translate_title without translator_option
+        form = FeedForm(data={**base_data, "translate_title": True})
+        self.assertFalse(form.is_valid())
+        self.assertIn("translator_option", form.errors)
+        self.assertNotIn("summarizer", form.errors)
+
+        # translate_content without translator_option
+        form = FeedForm(data={**base_data, "translate_content": True})
+        self.assertFalse(form.is_valid())
+        self.assertIn("translator_option", form.errors)
+        self.assertNotIn("summarizer", form.errors)
+
+        # summary without summarizer
+        form = FeedForm(data={**base_data, "summary": True})
+        self.assertFalse(form.is_valid())
+        self.assertIn("summarizer", form.errors)
+        self.assertNotIn("translator_option", form.errors)
+
+        # Both enabled without agents returns both field errors
+        form = FeedForm(
+            data={**base_data, "translate_title": True, "summary": True}
+        )
+        self.assertFalse(form.is_valid())
+        self.assertIn("translator_option", form.errors)
+        self.assertIn("summarizer", form.errors)
+
+        # None enabled without agents is valid
+        form = FeedForm(data=base_data)
+        self.assertTrue(form.is_valid(), form.errors)
+
+
+class DigestAdminFormOnboardingTest(TestCase):
+    def test_digest_form_help_text_links(self):
+        from core.admin.digest_admin import DigestAdminForm
+
+        # Zero OpenAI agents -> link to /agent/add
+        form = DigestAdminForm()
+        self.assertIn('href="/agent/add"', str(form.fields["summarizer"].help_text))
+
+        # Pending OpenAI agent -> link to /agent/list
+        agent = OpenAIAgent.objects.create(
+            name=f"Digest Agent {uuid.uuid4()}", api_key="key", valid=None
+        )
+        form = DigestAdminForm()
+        self.assertIn('href="/agent/list"', str(form.fields["summarizer"].help_text))
+
+        # Valid OpenAI agent -> no setup/status link
+        OpenAIAgent.objects.filter(pk=agent.pk).update(valid=True)
+        form = DigestAdminForm()
+        self.assertNotIn("/agent/add", str(form.fields["summarizer"].help_text))
+        self.assertNotIn("/agent/list", str(form.fields["summarizer"].help_text))
+
 
 class FilterFormTest(TestCase):
     def test_agent_under_revalidation_stays_selectable(self):

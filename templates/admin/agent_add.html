@@ -1,15 +1,56 @@
 {% extends 'admin/base_site.html' %}
 {% load i18n %}
-{% block content %}
-<p>{% trans "Which service provider you want to add?" %}</p>
-    <form action="{% url 'admin:agent_add' %}" method="post">
-        {% csrf_token %}
-        <select name="agent_name">
-            {% for agent in agent_choices %}
-            <option value="{{ agent.table_name }}">{{ agent.provider  }}</option>
-            {% endfor %}
-        </select><br /><br />
 
-        <input type="submit" name="apply" value="Confirm" />
-    </form>
+{% block breadcrumbs %}
+<ol class="breadcrumbs">
+  <li><a href="{% url 'admin:index' %}">{% trans "Home" %}</a></li>
+  <li><a href="{% url 'admin:agent_list' %}">{% trans "Agents" %}</a></li>
+  <li aria-current="page">{% trans "Add Agent" %}</li>
+</ol>
+{% endblock %}
+
+{% block content %}
+<div id="content-main">
+  <p>{% trans "Choose a service provider based on the features you want to enable." %}</p>
+  <form action="{% url 'admin:agent_add' %}" method="post">
+    {% csrf_token %}
+    <fieldset class="module aligned">
+      <div class="form-row">
+        <div>
+          <label for="id_agent_name" class="required">{% trans "Service Provider" %}:</label>
+          <select id="id_agent_name" name="agent_name">
+            {% for agent in agent_choices %}
+            <option value="{{ agent.table_name }}">{{ agent.provider }} — {{ agent.capabilities|join:", " }}</option>
+            {% endfor %}
+          </select>
+        </div>
+      </div>
+    </fieldset>
+
+    <div class="module">
+      <h2>{% trans "Provider Capabilities" %}</h2>
+      <table style="width: 100%">
+        <thead>
+          <tr>
+            <th scope="col">{% trans "Provider" %}</th>
+            <th scope="col">{% trans "Supported Capabilities" %}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for agent in agent_choices %}
+          <tr class="{% cycle 'row1' 'row2' %}">
+            <td><strong>{{ agent.provider }}</strong></td>
+            <td>{{ agent.capabilities|join:", " }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="submit-row">
+      <input type="submit" name="apply" value="{% trans 'Confirm' %}" class="default" />
+      <a href="{% url 'admin:agent_list' %}" class="closelink">{% trans "Cancel" %}</a>
+    </div>
+  </form>
+</div>
 {% endblock %}
